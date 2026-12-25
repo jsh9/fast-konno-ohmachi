@@ -181,10 +181,10 @@ def by_task(freq, spec):
 
 def draw(times, dark):
     """A bar chart in the style of the uv and Ruff READMEs, as SVG text."""
-    primary, secondary, grid, gray, accent = (
-        ("#efefef", "#9c9c9c", "#383838", "#6b6b6b", "#338ced")
+    primary, secondary, gray, accent = (
+        ("#efefef", "#9c9c9c", "#6b6b6b", "#338ced")
         if dark
-        else ("#191919", "#666666", "#e4e4e4", "#b4b4b4", "#257de0")
+        else ("#191919", "#666666", "#b4b4b4", "#257de0")
     )
     left, top, plot, slot, height = 168, 8, 440, 34, 18
     bottom = top + slot * len(times)
@@ -192,6 +192,7 @@ def draw(times, dark):
     step = 5 if longest > 10 else 2 if longest > 4 else 1
     scale = plot / longest
     summary = ", ".join(f"{name}: {in_seconds(seconds)}" for name, seconds in times.items())
+    # Short ticks and a baseline: full gridlines would run through the labels.
     parts = [
         (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 {bottom + 28}" '
@@ -199,11 +200,12 @@ def draw(times, dark):
             'Helvetica, Arial, sans-serif" font-size="14">'
         ),
         f"<title>{summary}</title>",
+        f'<path d="M{left} {top}V{bottom}H{left + plot}" fill="none" stroke="{gray}"/>',
     ]
     for tick in range(0, int(longest) + 1, step):
         x = left + tick * scale
         parts.append(
-            f'<path d="M{x:.1f} {top}V{bottom}" stroke="{grid}"/>'
+            f'<path d="M{x:.1f} {bottom}v5" stroke="{gray}"/>'
             f'<text x="{x:.1f}" y="{bottom + 19}" text-anchor="middle" font-size="12" '
             f'fill="{secondary}">{tick} s</text>'
         )
