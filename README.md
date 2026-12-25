@@ -13,24 +13,32 @@ Konno-Ohmachi spectral smoothing for Python, written in Rust.
   <i>Smoothing a 15,000-point spectrum with the exact window, on one CPU core.</i>
 </p>
 
-- **More than 75,000 times faster than [pykooh](https://github.com/arkottke/pykooh)** on that spectrum, 50,000 times faster than [konnoohmachi](https://github.com/HerrMuellerluedenscheid/konnoohmachi), and 200,000 times faster than [obspy](https://github.com/obspy/obspy). [hvsrpy](https://github.com/jpvantassel/hvsrpy) only has a cut window, for which we are 6,700 times faster.
+- **More than 75,000 times faster than [pykooh](https://github.com/arkottke/pykooh)**, 50,000 times faster than [konnoohmachi](https://github.com/HerrMuellerluedenscheid/konnoohmachi), and 200,000 times faster than [obspy](https://github.com/obspy/obspy) on that spectrum. [hvsrpy](https://github.com/jpvantassel/hvsrpy) only has a cut window, for which this library is 6,700 times faster.
 - **The gap depends on the length.** It is 270 times over pykooh at 500 points, and it keeps growing past 15,000. See [Benchmarks](#benchmarks).
-- **Same results.** pykooh, konnoohmachi, and obspy agree with it to about 1e-14 of the peak. The speed comes from [a different algorithm](#how-it-works), not from a rougher window.
-- **Wheels** for Linux, macOS, and Windows, on x86-64 and arm64.
+- **Same results.** pykooh, konnoohmachi, and obspy agree with it to about 1e-14.
 
-## Background
+## Why it is so fast
 
-Konno-Ohmachi smoothing, from Konno & Ohmachi (1998) [[abstract](http://bssa.geoscienceworld.org/content/88/1/228.short), [PDF](http://www.eq.db.shibaura-it.ac.jp/papers/Konno&Ohmachi1998.pdf)], applies a window whose width is constant in log-frequency:
+Two things, which multiply. These are the times for the spectrum above:
 
-```text
-w = (sin(b log10(f / fc)) / (b log10(f / fc)))^4
-```
+| | Time | Faster than the row above |
+|---|---|---|
+| pykooh, compiled with Numba | 6.63 s | |
+| **1. Rust**: the same sums in plain Rust | 2.8 s | 2.4x |
+| **1. Rust**: with SIMD instructions | 0.22 s | 13x |
+| **2. A different algorithm**: this library | 0.000084 s | 2,600x |
 
-Low frequencies get a narrower window than high frequencies. Seismologists use that so the low-frequency part of a spectrum (below about 10 Hz) is not smeared out.
+**1. Rust.** The code compiles to machine code for every CPU family, and uses the widest vector instructions the CPU has (AVX-512, AVX2, or NEON) to work on up to eight numbers at a time.
 
-The plot below compares that window with a median filter on the Fourier amplitude spectrum of a ground acceleration recorded during the [2011 Tohoku-Oki earthquake](https://en.wikipedia.org/wiki/2011_T%C5%8Dhoku_earthquake_and_tsunami). Above about 5 Hz the two are similar. At lower frequencies the median filter flattens the spectrum.
+**2. The algorithm.** Konno-Ohmachi smoothing replaces every point of a spectrum by a weighted average of all points. The obvious way is to compute a weight for every pair of points: 225 million of them for 15,000 points, each with a sine. Twice the points take four times as long.
 
-![](demo.png)
+This library never looks at pairs. On a logarithmic frequency axis, the Konno-Ohmachi window has the same shape everywhere, and it is perfectly smooth: its Fourier transform is zero beyond a fixed limit. Such a window loses nothing if it is only known at evenly spaced positions, just as a band-limited sound loses nothing when it is sampled. So the library
+
+1. collects the points of the spectrum on an evenly spaced grid with a few hundred positions,
+2. smooths that small grid,
+3. reads the result off the grid at each output frequency.
+
+Every point is visited once on the way in and once on the way out, so twice the points take at most twice as long. This is not an approximation in practice: the error is smaller than the rounding error of double precision. See [How it works](#how-it-works) for more.
 
 ## Installation
 
@@ -38,52 +46,73 @@ The plot below compares that window with a median filter on the Fourier amplitud
 pip install fast-konno-ohmachi
 ```
 
-Wheels are built for CPython 3.10 and newer (abi3), on Linux x86_64 and arm64, macOS arm64 and x86_64, and Windows x64 and arm64. Installing from a source checkout needs a Rust toolchain.
+There are wheels for CPython 3.10 and newer on Linux, macOS, and Windows, for x86-64 and arm64. NumPy is the only dependency. Installing from source needs a Rust toolchain.
 
 ## Usage
+
+Smooth the spectrum of an accelerogram:
 
 ```python
 import numpy as np
 import fast_konno_ohmachi as ko
 
-freq = np.linspace(0.1, 20.0, 2000)
-signal = np.sin(freq)
+acceleration = np.loadtxt("demo/el_centro_1940.txt")
+interval = 0.02  # seconds between samples
 
-smoothed = ko.smooth(signal, freq, bandwidth=40)
+freq = np.fft.rfftfreq(acceleration.size, interval)[1:]  # without 0 Hz
+spectrum = np.abs(np.fft.rfft(acceleration))[1:] * interval
+
+smoothed = ko.smooth(spectrum, freq, bandwidth=40)
 ```
 
-`bandwidth` is the Konno-Ohmachi `b`. Lower values smooth more. The default is 40, and any positive finite number is allowed.
+`bandwidth` is the `b` of Konno and Ohmachi. Lower values smooth more, and 40 is the default. The frequencies have to be positive and increasing, which is why the sample at 0 Hz has to go. Their spacing can be anything.
 
-`freq` above is `freq_in`: the frequency of each input sample, in hertz. It has to be finite, positive, and strictly increasing, so drop the 0 Hz sample of an FFT first. The spacing can be anything: linear, logarithmic, or irregular. `freq_out` chooses where the smooth is written and defaults to `freq_in`.
+Get the result at frequencies of your choice, for example 100 of them, evenly spaced on a logarithmic axis:
 
 ```python
-coarse = np.geomspace(freq[0], freq[-1], 400)
-smoothed = ko.smooth(signal, freq, bandwidth=40, freq_out=coarse)
+freq_out = np.geomspace(0.1, 25, 100)
+smoothed = ko.smooth(spectrum, freq, bandwidth=40, freq_out=freq_out)
 ```
 
-When many spectra share their frequencies, prepare once and reuse it:
+Smooth many spectra that share their frequencies, such as the components of a record or the time windows of a spectral ratio:
 
 ```python
+spectra = np.vstack([spectrum, 2 * spectrum, 3 * spectrum])  # one per row
+
 weights = ko.PrecomputedWeights(freq, bandwidth=40)
-first = weights.apply(signal)
-
-batch = np.vstack([signal, signal * 0.5])
-many = weights.apply_many(batch)
+smoothed = weights.apply_many(spectra)     # all rows, on all cores
+smoothed_first = weights.apply(spectra[0])  # one spectrum
 ```
 
-Despite its name, `PrecomputedWeights` stores the weight of every (input, output) pair only for short spectra. For longer ones it stores a few numbers per frequency, so its memory grows with the length of the spectrum and not with the square of it. The attributes `freq_in`, `freq_out`, `bandwidth`, and `method` read back the constructor arguments, and the object can be pickled or copied.
+`PrecomputedWeights` needs memory in proportion to the length of the spectrum, not to its square. It can be pickled and copied.
 
-### Methods
+Cut the window off at `|b log10(f / fc)| = 3`, as hvsrpy does, and pykooh with `simplified=True`:
 
-`method="exact"` (the default) sums the published window over every input frequency.
+```python
+smoothed = ko.smooth(spectrum, freq, bandwidth=40, method="approx")
+```
 
-`method="approx"` cuts the window at `|b log10(f / fc)| = 3`, its main lobe, as pykooh does with `simplified=True`. Use it to match results made that way, or to keep a very loud band from leaking into a quiet one far from it. It is slower than `"exact"` on all but short spectra. If an output frequency has no input sample inside the cut, that one output uses the full window.
+Use this to match results made that way, or to keep a very loud band from leaking into a quiet one far from it. It is slower than the default on all but short spectra. If an output frequency has no sample inside the cut, that one output uses the full window.
 
-### Cores
+`n_cores` is how many cores a call may use. It is 1 by default for `smooth` and `apply`. `None` means all of them, and is the default for `apply_many`. A single spectrum shorter than about 50,000 points is done before a second thread would have started, so it always runs on one core. The result does not depend on `n_cores`, not even in the last bit.
 
-`n_cores` is how many cores a call may use: 1 by default for `smooth` and `apply`, and every available one for `apply_many`. `None` means every logical CPU available to the process, and a larger number raises `ValueError`. A single spectrum shorter than about 50,000 points finishes before a second thread would have started, so it runs on one core whatever `n_cores` says. Results are the same, bit for bit, for any `n_cores`.
+## Examples
 
-`demo/Demo_konno_ohmachi_smooth.py` smooths the spectrum plotted above. Running it needs `scipy` and `matplotlib`.
+Each figure shows a raw Fourier amplitude spectrum in gray, and the same spectrum smoothed with a bandwidth of 40 in blue. `demo/Demo_konno_ohmachi_smooth.py` draws them.
+
+**Imperial Valley, 1940.** The El Centro record, the best known accelerogram in earthquake engineering.
+
+![Acceleration at El Centro in 1940, and its spectrum before and after smoothing](demo/example-el-centro-1940.png)
+
+**Michoacan, 1985.** Recorded in Mexico City, 400 km from the earthquake. The soft lake bed under the station rang at 0.5 Hz, and the smooth spectrum shows it as a clear peak.
+
+![Acceleration in Mexico City in 1985, and its spectrum before and after smoothing](demo/example-mexico-city-1985.png)
+
+**Tohoku-Oki, 2011.** The 15,000-point spectrum behind the benchmarks.
+
+![Spectrum of the 2011 Tohoku-Oki earthquake before and after smoothing](demo/example-tohoku-2011.png)
+
+The first two records are in the public domain, from NOAA's [Strong Motion Earthquake Data Values of Digitized Strong-Motion Accelerograms, 1933-1994](https://doi.org/10.25921/4ac6-8z18).
 
 ## Benchmarks
 
@@ -134,17 +163,21 @@ Below 0.01 Hz, 18 of the 419 outputs have no sample in their window. There hvsrp
 
 ## How it works
 
-With `x = b log10(f)`, every output is a sum of `w(x - y)` times the signal over all samples, where `w(x) = (sin(x) / x)^4`. Computed as written, 15,000 points need 225 million windows, each with a sine. We tried that in Rust, C++, and Numba. With SIMD, and with trigonometric identities in place of the sines, the best version still takes 140 ms on one core. The language is not the bottleneck.
-
-But `w` is band-limited: its Fourier transform is a cubic B-spline that is exactly zero beyond wavenumber 4. So the sum can go through a uniform grid in `x`, as in a [nonuniform FFT](https://en.wikipedia.org/wiki/Non-uniform_discrete_Fourier_transform):
+With `x = b log10(f)`, every output is a sum of `w(x - y)` times the signal over all samples, where `w(x) = (sin(x) / x)^4`. The Fourier transform of `w` is a cubic B-spline, exactly zero beyond wavenumber 4. So the sum can go through a uniform grid in `x`, as in a [nonuniform FFT](https://doi.org/10.1137/18M120885X):
 
 1. spread each sample over the 16 nearest nodes of a grid with a spacing of pi/8;
-2. convolve the grid, which has a few hundred nodes, with a slightly modified window;
+2. convolve the grid with a slightly modified window, by FFT if it is long;
 3. read each output from its 16 nearest nodes.
 
-Each sample and each output is visited once, which makes the cost linear. The error of the grid is below the rounding error of float64, so the result is as exact as the direct sum. `src/grid.rs` has the details, including how samples in the same grid cell share their work and why no sample needs a logarithm.
+Greengard, Lee, and Inati (2006) sum the kernels sinc and sinc^2 [in a related way](https://doi.org/10.2140/camcos.2006.1.121), for images from magnetic resonance. The Konno-Ohmachi window is sinc^4.
+
+Samples in one grid cell share their work: a cell is reduced to twelve sums of powers, in a coordinate that is linear in frequency, so no sample needs a logarithm. `src/grid.rs` has the details.
 
 The cut window is not band-limited. `src/sliding.rs` writes it as a sum of eight cosines instead, which slide along the spectrum with running sums.
+
+## Tests
+
+The test suite smooths the three earthquakes above, starting from the accelerogram for the first two. It compares the results with the published formula, summed with 30 significant digits, and with the output of obspy, pykooh, konnoohmachi, and hvsrpy. The exact window has to match to 1e-11 and the cut window to 1e-9. The errors we measure are below 3e-14 and 3e-12. `tools/generate_references.py` computes the expected values without using this library.
 
 ## Version 0.2
 
