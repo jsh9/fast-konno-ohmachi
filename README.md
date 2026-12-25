@@ -19,12 +19,12 @@ A Python library for the spectral smoothing of [Konno and Ohmachi (1998)](https:
 
 ## 1. Why it is so fast
 
-There are two independent factors that contribute to the speed: an efficient implementation, and an efficient algorithm. The figure below starts from the time of pykooh and shows how much each step contributes. The axis is logarithmic, so the length of a bar represents a speedup factor. Each factor applies on top of the previous ones, so the total speedup is the product of all four: 1.2 × 4 × 8 × 2,100, which is 79,000 without the rounding.
+There are two independent factors that contribute to the speed: an efficient implementation (Rust, kernel optimization, and SIMD), and an efficient algorithm (band-limited gridding). Together they form _Fast_ Konno-Ohmachi. The figure below starts from the time of pykooh and shows how much each part contributes. The axis is logarithmic, so the length of a bar represents a speedup factor. Each factor applies on top of the previous ones, so the total speedup is the product of all four: 1.2 × 4 × 8 × 2,100, which is 79,000 without the rounding.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="demo/factors-dark.svg">
-    <img alt="Contribution of each factor: pykooh takes 6,630 ms. Rust makes it 1.2 times faster, kernel optimization 4 times, SIMD 8 times, and the fast Konno-Ohmachi transform 2,100 times. fast-konno-ohmachi takes 0.0836 ms, 79,000 times faster in total." src="demo/factors-light.svg">
+    <img alt="Contribution of each factor: pykooh takes 6,630 ms. Rust makes it 1.2 times faster, kernel optimization 4 times, SIMD 8 times, and band-limited gridding 2,100 times. Fast Konno-Ohmachi takes 0.0836 ms, 79,000 times faster in total." src="demo/factors-light.svg">
   </picture>
 </p>
 
@@ -36,19 +36,19 @@ The first three steps perform the same calculation as pykooh, with less time spe
 - **Kernel optimization** reduces the cost of the kernel, which is the calculation repeated for every pair of points. Each logarithm is computed once per point instead of once per pair, and the sine is replaced by a short polynomial.
 - **SIMD** stands for "Single Instruction, Multiple Data". Modern CPUs have instructions that perform the same operation on several numbers at once. The library detects at run time which ones are available, and processes up to eight numbers per instruction.
 
-### 1.2. Factor 2: the fast Konno-Ohmachi transform
+### 1.2. Factor 2: band-limited gridding
 
-We call the algorithm of this library the fast Konno-Ohmachi transform, in analogy to the fast Gauss transform and the fast sinc transform, which evaluate similar sums. It contributes a further factor of 2,100, on top of the 37 from the implementation.
+Band-limited gridding is the algorithm of this library. It contributes a further factor of 2,100, on top of the 37 from the implementation.
 
 Konno-Ohmachi smoothing replaces every point of a spectrum by a weighted average of all points. The direct approach computes a weight for every pair of points, which is 225 million weights for 15,000 points. Doubling the number of points quadruples the work.
 
-The fast Konno-Ohmachi transform does not compute weights for pairs. On a logarithmic frequency axis, the Konno-Ohmachi window has the same shape at every frequency, and its Fourier transform is zero beyond a fixed limit. Such a window is fully described by its values on an evenly spaced grid, in the same way that a band-limited signal is fully described by its samples. The algorithm therefore
+Band-limited gridding does not compute weights for pairs. On a logarithmic frequency axis, the Konno-Ohmachi window has the same shape at every frequency, and its Fourier transform is zero beyond a fixed limit: the window is band-limited. Such a window is fully described by its values on an evenly spaced grid, in the same way that a band-limited signal is fully described by its samples. The algorithm therefore
 
 1. transfers the points of the spectrum to an evenly spaced grid of a few hundred nodes,
 2. smooths the values on that grid, and
 3. reads the result from the grid at each output frequency.
 
-Every point is processed once on the way to the grid and once on the way back, so doubling the number of points at most doubles the work. The error of the transform is smaller than the rounding error of double-precision arithmetic. [Section 6](#6-details-of-the-fast-konno-ohmachi-transform) gives the details.
+Every point is processed once on the way to the grid and once on the way back, so doubling the number of points at most doubles the work. The error of the gridding is smaller than the rounding error of double-precision arithmetic. [Section 6](#6-details-of-band-limited-gridding) gives the details.
 
 ## 2. Installation
 
@@ -192,7 +192,7 @@ This compares `PrecomputedWeights` with `CachedSmoother` of pykooh, which stores
 | 1 spectrum | 419 | 0.0307 | 3.27 | 110x |
 | 64 spectra | 419 | 1.69 | 210 | 120x |
 
-## 6. Details of the fast Konno-Ohmachi transform
+## 6. Details of band-limited gridding
 
 With `x = b log10(f)`, every output is a sum of `w(x - y)` times the signal over all samples, where `w(x) = (sin(x) / x)^4`. The Fourier transform of `w` is a cubic B-spline, which is exactly zero beyond wavenumber 4. The sum can therefore be evaluated on a uniform grid in `x`, as in a [nonuniform fast Fourier transform](https://doi.org/10.1137/18M120885X):
 

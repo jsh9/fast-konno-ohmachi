@@ -183,7 +183,7 @@ FACTORS = (
     ("Rust", "compiled to machine code", 5.58),
     ("Kernel optimization", "fewer logarithms, faster sine", 1.41),
     ("SIMD", "8 numbers per instruction", 0.177),
-    ("Fast Konno-Ohmachi transform", "no pairs of points", None),
+    ("Band-limited gridding", "no pairs of points", None),
 )
 
 FONT = "-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif"
@@ -251,7 +251,7 @@ def draw_factors(times, dark):
     """How each factor shortens pykooh's time to ours, on a logarithmic axis: the
     length of a bar is the factor."""
     primary, secondary, gray, accent = colors(dark)
-    left, top, slot, height, decade = 240, 8, 44, 20, 60
+    left, top, slot, height, decade = 190, 8, 44, 20, 66
     steps = [(name, note, value or times["fast-konno-ohmachi"]) for name, note, value in FACTORS]
     bottom = top + slot * (len(steps) + 2)
 
@@ -307,8 +307,8 @@ def draw_factors(times, dark):
     last = top + slot * (len(steps) + 1.5)
     carry(before, last - slot + half, last - 5)
     total = f", {ratio(times['pykooh'], before)[:-1]}× faster in total"
-    end(len(steps) + 1, "fast-konno-ohmachi", before, 600, total)
-    summary.append(f"fast-konno-ohmachi: {milliseconds(before)} ms{total}")
+    end(len(steps) + 1, "Fast Konno-Ohmachi", before, 600, total)
+    summary.append(f"Fast Konno-Ohmachi: {milliseconds(before)} ms{total}")
     return svg(bottom + 28, ", ".join(summary), parts)
 
 
