@@ -995,4 +995,58 @@ mod tests {
             assert_eq!(check(&freq), format!("freq_in[{at}] must be finite"));
         }
     }
+
+    /// Measures what each factor of the speed contributes, for the README:
+    ///
+    /// ```text
+    /// cargo test --release -- --ignored --nocapture time_each_factor
+    /// ```
+    ///
+    /// With `RUSTFLAGS="-C no-vectorize-loops -C no-vectorize-slp"` the
+    /// portable kernels are compiled without any SIMD instructions.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn time_each_factor() {
+        fn best(runs: usize, mut run: impl FnMut()) -> f64 {
+            let time = |_| {
+                let start = std::time::Instant::now();
+                run();
+                start.elapsed().as_secs_f64() * 1e3
+            };
+            (0..runs).map(time).fold(f64::INFINITY, f64::min)
+        }
+        let freq: Vec<f64> = (1..=15_000).map(|i| f64::from(i) / 300.0).collect();
+        let signal = wave(freq.len());
+        let mut out = vec![0.0; freq.len()];
+        // The operations of pykooh: a logarithm and a sine for every pair.
+        let plain = best(2, || {
+            for (fc, value) in freq.iter().zip(&mut out) {
+                let (mut total, mut sum) = (0.0, 0.0);
+                for (f, s) in freq.iter().zip(&signal) {
+                    let x = 40.0 * (f / fc).log10();
+                    let weight = if f == fc { 1.0 } else { (x.sin() / x).powi(4) };
+                    total += weight * s;
+                    sum += weight;
+                }
+                *value = total / sum;
+            }
+        });
+        println!("every pair as pykooh does it: {plain:.0} ms");
+        // The same with one logarithm per sample.
+        for isa in Isa::all() {
+            let mut problem = Problem::new(&freq, &freq, 40.0);
+            problem.isa = isa;
+            let direct = best(3, || {
+                let all = (0..freq.len()).map(|c| (c, 0, freq.len())).collect();
+                problem
+                    .direct(Window::Exact, all, &signal, &mut out, 1)
+                    .unwrap();
+            });
+            let grid = best(1000, || {
+                let (grid, _) = problem.grid(f64::INFINITY).unwrap();
+                grid.smooth(&freq, &freq, &signal, &mut out, 1);
+            });
+            println!("{isa:?}: every pair {direct:.0} ms, grid {grid:.4} ms");
+        }
+    }
 }

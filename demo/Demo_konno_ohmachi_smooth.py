@@ -7,7 +7,8 @@ Smooth the Fourier amplitude spectra of three well-known earthquakes.
 
 Two of the records are accelerograms, el_centro_1940.txt and
 mexico_city_1985.txt. The third, spectrum.mat, is the spectrum of a ground
-acceleration recorded during the 2011/3/11 Magnitude-9.0 Tohoku-Oki earthquake.
+acceleration recorded at a KiK-net station during the 2011/3/11 Magnitude-9.0
+Tohoku-Oki earthquake.
 """
 
 import argparse
