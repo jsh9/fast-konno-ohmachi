@@ -181,9 +181,9 @@ def by_task(freq, spec):
 # the second one without SIMD instructions: see that test in src/kernel.rs.
 FACTORS = (
     ("Rust", "compiled to machine code", 5.58),
-    ("Cheaper arithmetic", "for every pair of points", 1.41),
+    ("Kernel optimization", "fewer logarithms, faster sine", 1.41),
     ("SIMD", "8 numbers per instruction", 0.177),
-    ("Algorithm", "no pairs of points", None),
+    ("Fast Konno-Ohmachi transform", "no pairs of points", None),
 )
 
 FONT = "-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif"
@@ -251,7 +251,7 @@ def draw_factors(times, dark):
     """How each factor shortens pykooh's time to ours, on a logarithmic axis: the
     length of a bar is the factor."""
     primary, secondary, gray, accent = colors(dark)
-    left, top, slot, height, decade = 190, 8, 44, 20, 66
+    left, top, slot, height, decade = 240, 8, 44, 20, 60
     steps = [(name, note, value or times["fast-konno-ohmachi"]) for name, note, value in FACTORS]
     bottom = top + slot * (len(steps) + 2)
 

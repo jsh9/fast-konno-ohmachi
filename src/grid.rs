@@ -1,4 +1,5 @@
-//! Exact smoothing in time linear in the number of samples and outputs.
+//! The fast Konno-Ohmachi transform: exact smoothing in time linear in the
+//! number of samples and outputs.
 //!
 //! With `x = b log10(f)`, smoothing is a sum of `w(x - y)` over samples, where
 //! `w(x) = (sin(x) / x)^4`. That window is band-limited: its Fourier transform
