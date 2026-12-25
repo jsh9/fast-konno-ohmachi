@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::cells::{cell_count, Cells};
 use crate::direct::{dot, Positions, Window};
 use crate::grid::Grid;
-use crate::parallel::{for_each, workers};
+use crate::parallel::for_each;
 use crate::simd::{multiversion, Isa, Simd};
 use crate::sliding::{windows, Sliding, CUT_STEP};
 use crate::tables::STEP;
@@ -87,13 +87,48 @@ pub fn bad_core_count(n_cores: impl std::fmt::Display, positive: bool) -> Kernel
     }
 }
 
-pub fn resolve_cores(n_cores: Option<isize>) -> Result<usize, KernelError> {
-    match n_cores {
-        // Asking for the count takes a system call or more, so skip it for 1.
-        Some(1) => Ok(1),
-        None => Ok(available_cores()),
-        Some(n) if n >= 1 && (n as usize) <= available_cores() => Ok(n as usize),
-        Some(n) => Err(bad_core_count(n, n >= 1)),
+/// How many cores a call may use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cores {
+    /// Every core available to the process.
+    All,
+    AtMost(usize),
+}
+
+impl Cores {
+    pub fn new(n_cores: Option<isize>) -> Result<Self, KernelError> {
+        // Counting the cores reads the process's CPU quota from the file
+        // system, which takes a fifth as long as smoothing a long record. So
+        // remember the count, and only ask again about a larger one.
+        static KNOWN: AtomicUsize = AtomicUsize::new(1);
+        match n_cores {
+            None => Ok(Cores::All),
+            Some(n) if n < 1 => Err(bad_core_count(n, false)),
+            Some(n) if n as usize <= KNOWN.load(Ordering::Relaxed) => Ok(Cores::AtMost(n as usize)),
+            Some(n) => {
+                let available = available_cores();
+                KNOWN.store(available, Ordering::Relaxed);
+                if n as usize <= available {
+                    Ok(Cores::AtMost(n as usize))
+                } else {
+                    Err(bad_core_count(n, true))
+                }
+            }
+        }
+    }
+
+    /// Threads worth using for about `nanoseconds` of work on one core.
+    fn workers(self, nanoseconds: f64) -> usize {
+        /// Work that makes up for starting a thread.
+        const WORK_PER_THREAD: f64 = 100_000.0;
+        let useful = (nanoseconds / WORK_PER_THREAD) as usize;
+        if useful <= 1 {
+            return 1;
+        }
+        match self {
+            Cores::All => available_cores().min(useful),
+            Cores::AtMost(n) => n.min(useful),
+        }
     }
 }
 
@@ -359,13 +394,13 @@ impl<'a> Problem<'a> {
         &self,
         signal: &[f64],
         out: &mut [f64],
-        n_cores: usize,
+        cores: Cores,
     ) -> Result<(), KernelError> {
         let samples = self.freq_in.len();
         let direct_time = self.direct_time(self.pairs(), cost::DIRECT_EXACT_PAIR);
         let outputs = match self.grid(direct_time) {
             Some((grid, time)) => {
-                let workers = workers(n_cores, time);
+                let workers = cores.workers(time);
                 let least = grid.smooth(self.freq_in, self.freq_out, signal, out, workers);
                 if least >= LEAST_WEIGHT * samples as f64 {
                     return Ok(());
@@ -376,20 +411,15 @@ impl<'a> Problem<'a> {
         };
         let time = cost::DIRECT_EXACT_PAIR * outputs.len() as f64 * samples as f64;
         let outputs = outputs.into_iter().map(|c| (c, 0, samples)).collect();
-        self.direct(Window::Exact, outputs, signal, out, workers(n_cores, time))
+        self.direct(Window::Exact, outputs, signal, out, cores.workers(time))
     }
 
-    fn smooth_cut(
-        &self,
-        signal: &[f64],
-        out: &mut [f64],
-        n_cores: usize,
-    ) -> Result<(), KernelError> {
+    fn smooth_cut(&self, signal: &[f64], out: &mut [f64], cores: Cores) -> Result<(), KernelError> {
         let mut windows = self.windows();
         let direct_time = self.direct_time(windows.pairs, cost::DIRECT_CUT_PAIR);
         match self.sliding(&mut windows, direct_time) {
             Some((sliding, time)) => {
-                let workers = workers(n_cores, time);
+                let workers = cores.workers(time);
                 let thin = sliding.smooth(self.freq_in, self.freq_out, signal, out, workers);
                 if !thin.is_empty() {
                     self.direct(Window::Cut, thin, signal, out, 1)?;
@@ -400,7 +430,7 @@ impl<'a> Problem<'a> {
                     .map(|c| (c, windows.low[c], windows.high[c]))
                     .filter(|(_, from, to)| from < to)
                     .collect();
-                let workers = workers(n_cores, direct_time);
+                let workers = cores.workers(direct_time);
                 self.direct(Window::Cut, outputs, signal, out, workers)?;
             }
         }
@@ -409,8 +439,7 @@ impl<'a> Problem<'a> {
         }
         let freq_out: Vec<f64> = windows.empty.iter().map(|&c| self.freq_out[c]).collect();
         let mut exact = vec![0.0; freq_out.len()];
-        self.at(&freq_out)
-            .smooth_exact(signal, &mut exact, n_cores)?;
+        self.at(&freq_out).smooth_exact(signal, &mut exact, cores)?;
         for (c, value) in windows.empty.into_iter().zip(exact) {
             out[c] = value;
         }
@@ -424,7 +453,7 @@ pub fn smooth_signal(
     signal: &[f64],
     bandwidth: f64,
     method: Method,
-    n_cores: usize,
+    cores: Cores,
 ) -> Result<Vec<f64>, KernelError> {
     let problem = Problem::new(freq_in, freq_out, bandwidth);
     problem.validate()?;
@@ -437,8 +466,8 @@ pub fn smooth_signal(
     }
     let mut out = vec![0.0; freq_out.len()];
     match method {
-        Method::Exact => problem.smooth_exact(signal, &mut out, n_cores)?,
-        Method::Approx => problem.smooth_cut(signal, &mut out, n_cores)?,
+        Method::Exact => problem.smooth_exact(signal, &mut out, cores)?,
+        Method::Approx => problem.smooth_cut(signal, &mut out, cores)?,
     }
     Ok(out)
 }
@@ -620,7 +649,7 @@ impl Plan {
         })
     }
 
-    pub fn apply(&self, signal: &[f64], n_cores: usize) -> Result<Vec<f64>, KernelError> {
+    pub fn apply(&self, signal: &[f64], cores: Cores) -> Result<Vec<f64>, KernelError> {
         if signal.len() != self.freq_in.len() {
             return Err(invalid(format!(
                 "signal length ({}) must match freq_in ({})",
@@ -629,7 +658,7 @@ impl Plan {
             )));
         }
         let mut out = vec![0.0; self.freq_out.len()];
-        self.apply_rows(signal, &mut out, workers(n_cores, self.time));
+        self.apply_rows(signal, &mut out, cores.workers(self.time));
         Ok(out)
     }
 
@@ -640,7 +669,7 @@ impl Plan {
         signals: &[f64],
         n_rows: usize,
         n_cols: usize,
-        n_cores: usize,
+        cores: Cores,
     ) -> Result<Vec<f64>, KernelError> {
         if n_cols != self.freq_in.len() {
             return Err(invalid(format!(
@@ -651,7 +680,7 @@ impl Plan {
         }
         let n_out = self.freq_out.len();
         let mut flat = zeroed_output(n_rows, n_out)?;
-        let workers = workers(n_cores, self.time * n_rows as f64);
+        let workers = cores.workers(self.time * n_rows as f64);
         if n_rows <= 1 || workers == 1 {
             self.apply_rows(signals, &mut flat, workers);
             return Ok(flat);
@@ -819,8 +848,15 @@ mod tests {
                     let expected = reference(&freq_in, &freq_out, &signal, bandwidth, method);
                     let label = format!("{name} {method:?} b={bandwidth}");
                     let smooth = |cores| {
-                        smooth_signal(&freq_in, &freq_out, &signal, bandwidth, method, cores)
-                            .unwrap()
+                        smooth_signal(
+                            &freq_in,
+                            &freq_out,
+                            &signal,
+                            bandwidth,
+                            method,
+                            Cores::AtMost(cores),
+                        )
+                        .unwrap()
                     };
                     let one = smooth(1);
                     assert_close(&one, &expected, 1e-9, &label);
@@ -828,7 +864,12 @@ mod tests {
                     let plan =
                         Plan::new(freq_in[..].into(), freq_out[..].into(), bandwidth, method)
                             .unwrap();
-                    assert_close(&plan.apply(&signal, 1).unwrap(), &expected, 1e-9, &label);
+                    assert_close(
+                        &plan.apply(&signal, Cores::AtMost(1)).unwrap(),
+                        &expected,
+                        1e-9,
+                        &label,
+                    );
                 }
             }
         }
@@ -875,10 +916,12 @@ mod tests {
                     for rows in [0, 1, 2, 7] {
                         for cores in [1, 3] {
                             let flat = plan
-                                .apply_many(&signals[..rows * n], rows, n, cores)
+                                .apply_many(&signals[..rows * n], rows, n, Cores::AtMost(cores))
                                 .unwrap();
                             for r in 0..rows {
-                                let one = plan.apply(&signals[r * n..(r + 1) * n], cores).unwrap();
+                                let one = plan
+                                    .apply(&signals[r * n..(r + 1) * n], Cores::AtMost(cores))
+                                    .unwrap();
                                 let row = &flat[r * freq_out.len()..(r + 1) * freq_out.len()];
                                 assert_eq!(row, one, "{name} {method:?} b={bandwidth} row {r}");
                             }
@@ -899,7 +942,15 @@ mod tests {
             .collect();
         for bandwidth in [40.0, 188.5] {
             let expected = reference(&freq, &freq, &signal, bandwidth, Method::Exact);
-            let found = smooth_signal(&freq, &freq, &signal, bandwidth, Method::Exact, 1).unwrap();
+            let found = smooth_signal(
+                &freq,
+                &freq,
+                &signal,
+                bandwidth,
+                Method::Exact,
+                Cores::AtMost(1),
+            )
+            .unwrap();
             assert_close(&found, &expected, 1e-10, "quiet band");
         }
     }
@@ -911,7 +962,14 @@ mod tests {
         // that underflows.
         let freq_out = [10f64.powf(1e-300)];
         assert_eq!(freq_out, [1.0]);
-        let error = smooth_signal(&[1.0], &[1e300], &[1.0], 1e82, Method::Exact, 1);
+        let error = smooth_signal(
+            &[1.0],
+            &[1e300],
+            &[1.0],
+            1e82,
+            Method::Exact,
+            Cores::AtMost(1),
+        );
         assert!(matches!(error, Err(KernelError::Invalid(m)) if m.contains("summed to zero")));
     }
 

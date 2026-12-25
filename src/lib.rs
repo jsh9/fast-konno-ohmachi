@@ -8,9 +8,7 @@ use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyType};
 
-use crate::kernel::{
-    bad_core_count, parse_method, resolve_cores, smooth_signal, KernelError, Plan,
-};
+use crate::kernel::{bad_core_count, parse_method, smooth_signal, Cores, KernelError, Plan};
 
 mod cells;
 mod direct;
@@ -177,9 +175,9 @@ fn smooth<'py>(
         None => freq_in,
     };
     let method = parse_method(method).map_err(kernel_error)?;
-    let n_cores = resolve_cores(n_cores).map_err(kernel_error)?;
+    let cores = Cores::new(n_cores).map_err(kernel_error)?;
     let smoothed = py
-        .detach(|| smooth_signal(freq_in, freq_out, signal, bandwidth, method, n_cores))
+        .detach(|| smooth_signal(freq_in, freq_out, signal, bandwidth, method, cores))
         .map_err(kernel_error)?;
     Ok(PyArray1::from_vec(py, smoothed))
 }
@@ -288,9 +286,9 @@ impl PrecomputedWeights {
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
         let signal = f64_array_1d(py, signal)?.readonly();
         let signal = signal.as_slice().map_err(unreadable)?;
-        let n_cores = resolve_cores(n_cores).map_err(kernel_error)?;
+        let cores = Cores::new(n_cores).map_err(kernel_error)?;
         let smoothed = py
-            .detach(|| self.plan.apply(signal, n_cores))
+            .detach(|| self.plan.apply(signal, cores))
             .map_err(kernel_error)?;
         Ok(PyArray1::from_vec(py, smoothed))
     }
@@ -316,10 +314,10 @@ impl PrecomputedWeights {
         } else {
             signals.as_slice().map_err(unreadable)?
         };
-        let n_cores = resolve_cores(n_cores).map_err(kernel_error)?;
+        let cores = Cores::new(n_cores).map_err(kernel_error)?;
         let n_out = self.plan.freq_out.len();
         let smoothed = py
-            .detach(|| self.plan.apply_many(signals, rows, cols, n_cores))
+            .detach(|| self.plan.apply_many(signals, rows, cols, cores))
             .map_err(kernel_error)?;
         matrix_out(py, smoothed, rows, n_out)
     }

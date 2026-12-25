@@ -5,14 +5,6 @@
 
 use std::sync::Mutex;
 
-/// Work, in nanoseconds of one core, that makes up for starting a thread.
-const WORK_PER_THREAD: f64 = 100_000.0;
-
-/// Threads worth using for about `nanoseconds` of work.
-pub fn workers(n_cores: usize, nanoseconds: f64) -> usize {
-    n_cores.min((nanoseconds / WORK_PER_THREAD) as usize).max(1)
-}
-
 /// Runs `work` on every task. Threads take the next task as they free up.
 pub fn for_each<T: Send>(workers: usize, tasks: Vec<T>, work: impl Fn(T) + Sync) {
     let workers = workers.min(tasks.len());

@@ -302,6 +302,28 @@ def test_exact_keeps_quiet_bands_apart_from_loud_ones(bandwidth):
     np.testing.assert_allclose(smoothed[pick], reference, rtol=1e-9)
 
 
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("lowest", [1e-307, 1e-250, 1e250, 1e303])
+def test_extreme_frequencies(lowest, method):
+    freq = np.linspace(1.0, 50.0, 3000)
+    signal = np.cos(freq) + 1.5
+    expected = ko.smooth(signal, freq, method=method)
+    smoothed = ko.smooth(signal, freq * lowest, method=method)
+    np.testing.assert_allclose(smoothed, expected, rtol=1e-9)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_sparse_samples_at_a_high_bandwidth(method):
+    # Windows here hold one sample or none.
+    rng = np.random.default_rng(2)
+    freq = np.exp(np.cumsum(rng.exponential(1, 2000)) * 0.027)
+    signal = rng.uniform(0.1, 1.0, freq.size)
+    freq_out = np.sort(np.exp(rng.uniform(0, np.log(freq[-1]), 40)))
+    smoothed = ko.smooth(signal, freq, 1730, freq_out=freq_out, method=method)
+    reference = _reference(signal, freq, freq_out, 1730, method)
+    np.testing.assert_allclose(smoothed, reference, rtol=1e-7)
+
+
 def test_outputs_far_from_every_sample():
     freq = np.linspace(1.0, 10.0, 3000)
     signal = np.cos(freq) + 2.0

@@ -21,6 +21,8 @@ pub struct Run {
 /// polynomial coordinate. Wider cells, which take a very low bandwidth, bend
 /// the logarithm too much, and use `x` instead.
 const WIDEST_LINEAR_CELL: f64 = 0.2;
+/// Frequencies between which a cell's width and its inverse stay finite.
+const LINEAR_FREQUENCIES: std::ops::Range<f64> = 1e-280..1e280;
 
 /// `freq_in` and `freq_out` sorted into common cells.
 pub struct Cells {
@@ -106,7 +108,10 @@ impl Cells {
     ) -> Self {
         let low = freq_in[0].min(freq_out[0]);
         let width = step * std::f64::consts::LN_10 / bandwidth;
-        let linear = width <= WIDEST_LINEAR_CELL;
+        let high = freq_in[freq_in.len() - 1].max(freq_out[freq_out.len() - 1]);
+        let linear = width <= WIDEST_LINEAR_CELL
+            && LINEAR_FREQUENCIES.contains(&low)
+            && LINEAR_FREQUENCIES.contains(&high);
         let position = |f: &f64| (f / low).ln() / width;
         let mut cells = Cells {
             edges: if linear {

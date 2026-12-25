@@ -6,9 +6,9 @@
 
 use crate::simd::{multiversion, Isa, Simd};
 
-/// `x = b log10(f)` of every sample, measured from `reference`. Differences of
-/// `x` are all that matters, and a reference near the middle of the axis keeps
-/// the values, and so their rounding errors, small.
+/// `x = b log10(f / reference)` of every sample. Only differences of `x`
+/// matter, and a reference near the middle of the axis keeps the values, and so
+/// their rounding errors, small. It is a power of two, which divides exactly.
 pub struct Positions {
     x: Vec<f64>,
     bandwidth: f64,
@@ -29,25 +29,24 @@ pub enum Window {
 
 impl Positions {
     pub fn new(isa: Isa, freq_in: &[f64], freq_out: &[f64], bandwidth: f64) -> Self {
-        let low = freq_in[0].min(freq_out[0]).log10();
-        let high = freq_in[freq_in.len() - 1]
-            .max(freq_out[freq_out.len() - 1])
-            .log10();
-        let reference = 0.5 * (low + high);
+        let low = freq_in[0].min(freq_out[0]);
+        let high = freq_in[freq_in.len() - 1].max(freq_out[freq_out.len() - 1]);
+        let middle = 0.5 * (low.log2() + high.log2());
+        let reference = middle.round().exp2();
         Positions {
             x: freq_in
                 .iter()
-                .map(|f| bandwidth * (f.log10() - reference))
+                .map(|f| bandwidth * (f / reference).log10())
                 .collect(),
             bandwidth,
             reference,
-            huge: bandwidth * (high - low) > 1e12,
+            huge: bandwidth * (high.log10() - low.log10()) > 1e12,
             isa,
         }
     }
 
     fn of(&self, frequency: f64) -> f64 {
-        self.bandwidth * (frequency.log10() - self.reference)
+        self.bandwidth * (frequency / self.reference).log10()
     }
 
     /// `(sum of weight * signal, sum of weight)` at output frequency `fc` over
@@ -161,8 +160,11 @@ unsafe fn sum_body<S: Simd, const CUT: bool>(x: &[f64], signal: &[f64], y: f64) 
     }
     let left = n - j;
     if left > 0 {
-        let w = weight::<S, CUT>(S::sub(S::load_first(x.as_ptr().add(j), left), center));
-        let w = S::mul(w, S::ones_first(left));
+        // Lanes without a sample get t = 0: the polynomial of the cut window
+        // could overflow on anything far from it.
+        let ones = S::ones_first(left);
+        let t = S::sub(S::load_first(x.as_ptr().add(j), left), center);
+        let w = S::mul(weight::<S, CUT>(S::mul(t, ones)), ones);
         total = S::mul_add(w, S::load_first(signal.as_ptr().add(j), left), total);
         weights = S::add(weights, w);
     }
@@ -250,6 +252,18 @@ mod tests {
                     assert!((sums[0] - expected[0]).abs() < 1e-13);
                     assert!((sums[1] - expected[1]).abs() < 1e-13);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_lanes_do_not_matter_far_from_zero() {
+        for isa in Isa::all() {
+            for n in 1..9 {
+                let x: Vec<f64> = (0..n).map(|i| 1e6 + f64::from(i) * 0.1).collect();
+                let signal = vec![2.0; x.len()];
+                let [total, weight] = sum_cut(isa, &x, &signal, 1e6 + 0.3);
+                assert!((total / weight - 2.0).abs() < 1e-15, "{isa:?} {n}");
             }
         }
     }
