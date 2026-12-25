@@ -19,12 +19,12 @@ A Python library for the spectral smoothing of [Konno and Ohmachi (1998)](https:
 
 ## 1. Why it is so fast
 
-There are two independent factors that contribute to the speed: an efficient implementation, and an efficient algorithm. The figure below starts from the time of pykooh and shows how much each step contributes. The axis is logarithmic, so the length of a bar represents a speedup factor.
+There are two independent factors that contribute to the speed: an efficient implementation, and an efficient algorithm. The figure below starts from the time of pykooh and shows how much each step contributes. The axis is logarithmic, so the length of a bar represents a speedup factor. Each factor applies on top of the previous ones, so the total speedup is the product of all four: 1.2 × 4 × 8 × 2,100, which is 79,000 without the rounding.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="demo/factors-dark.svg">
-    <img alt="Contribution of each factor: pykooh takes 6,630 ms. Rust makes it 1.2 times faster, cheaper arithmetic 4 times, SIMD 8 times, and the algorithm 2,100 times. fast-konno-ohmachi takes 0.0836 ms." src="demo/factors-light.svg">
+    <img alt="Contribution of each factor: pykooh takes 6,630 ms. Rust makes it 1.2 times faster, cheaper arithmetic 4 times, SIMD 8 times, and the algorithm 2,100 times. fast-konno-ohmachi takes 0.0836 ms, 79,000 times faster in total." src="demo/factors-light.svg">
   </picture>
 </p>
 
@@ -37,6 +37,8 @@ The first three steps perform the same calculation as pykooh, with less time spe
 - **SIMD** stands for "Single Instruction, Multiple Data". Modern CPUs have instructions that perform the same operation on several numbers at once. The library detects at run time which ones are available, and processes up to eight numbers per instruction.
 
 ### 1.2. Factor 2: the algorithm
+
+The algorithm contributes a further factor of 2,100, on top of the 37 from the implementation.
 
 Konno-Ohmachi smoothing replaces every point of a spectrum by a weighted average of all points. The direct approach computes a weight for every pair of points, which is 225 million weights for 15,000 points. Doubling the number of points quadruples the work.
 

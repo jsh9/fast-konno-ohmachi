@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 300" width="680" role="img" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
-<title>pykooh: 6,630 ms, Rust: 1.2× faster, Cheaper arithmetic: 4× faster, SIMD: 8× faster, Algorithm: 2,100× faster, fast-konno-ohmachi: 0.0836 ms</title>
+<title>pykooh: 6,630 ms, Rust: 1.2× faster, Cheaper arithmetic: 4× faster, SIMD: 8× faster, Algorithm: 2,100× faster, fast-konno-ohmachi: 0.0836 ms, 79,000× faster in total</title>
 <path d="M190 272H586.0" stroke="#b4b4b4"/>
 <path d="M190.0 272v5" stroke="#b4b4b4"/>
 <text x="190.0" y="291.0" text-anchor="middle" font-size="12" font-weight="400" fill="#666666">0.01 ms</text>
@@ -41,5 +41,5 @@
 <path d="M250.9 216.0V245.0" stroke="#b4b4b4" stroke-dasharray="2 3"/>
 <circle cx="250.9" cy="250.0" r="5" fill="#191919"/>
 <text x="178.0" y="255.0" text-anchor="end" font-size="14" font-weight="600" fill="#191919">fast-konno-ohmachi</text>
-<text x="262.9" y="255.0" text-anchor="start" font-size="14" font-weight="600" fill="#191919">0.0836 ms</text>
+<text x="262.9" y="255.0" text-anchor="start" font-size="14" font-weight="600" fill="#191919">0.0836 ms, 79,000× faster in total</text>
 </svg>

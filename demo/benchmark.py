@@ -266,14 +266,14 @@ def draw_factors(times, dark):
         label = f"{10.0 ** (exponent + 3):,g}" if exponent < 1 else "10,000"
         parts.append(text(x, bottom + 19, f"{label} ms", secondary, "middle", 12))
 
-    def end(row, name, seconds, weight):
+    def end(row, name, seconds, weight, note=""):
         """A dot for a total, with its time."""
         x, y = at(seconds), top + slot * (row + 0.5)
         parts.extend(
             [
                 f'<circle cx="{x:.1f}" cy="{y}" r="5" fill="{primary}"/>',
                 text(left - 12, y + 5, name, primary, "end", weight=weight),
-                text(x + 12, y + 5, f"{milliseconds(seconds)} ms", primary, weight=weight),
+                text(x + 12, y + 5, f"{milliseconds(seconds)} ms{note}", primary, weight=weight),
             ]
         )
 
@@ -306,8 +306,9 @@ def draw_factors(times, dark):
         before = after
     last = top + slot * (len(steps) + 1.5)
     carry(before, last - slot + half, last - 5)
-    end(len(steps) + 1, "fast-konno-ohmachi", before, 600)
-    summary.append(f"fast-konno-ohmachi: {milliseconds(before)} ms")
+    total = f", {ratio(times['pykooh'], before)[:-1]}× faster in total"
+    end(len(steps) + 1, "fast-konno-ohmachi", before, 600, total)
+    summary.append(f"fast-konno-ohmachi: {milliseconds(before)} ms{total}")
     return svg(bottom + 28, ", ".join(summary), parts)
 
 
