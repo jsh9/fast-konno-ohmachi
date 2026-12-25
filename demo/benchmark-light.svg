@@ -1,10 +1,11 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 138" width="680" role="img" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
-<title>fast-konno-ohmachi: 0.00009 s, konnoohmachi: 4.43 s, pykooh: 6.64 s</title>
-<path d="M168.0 8V110" stroke="#e4e4e4"/><text x="168.0" y="129" text-anchor="middle" font-size="12" fill="#666666">0 s</text>
-<path d="M300.6 8V110" stroke="#e4e4e4"/><text x="300.6" y="129" text-anchor="middle" font-size="12" fill="#666666">2 s</text>
-<path d="M433.1 8V110" stroke="#e4e4e4"/><text x="433.1" y="129" text-anchor="middle" font-size="12" fill="#666666">4 s</text>
-<path d="M565.7 8V110" stroke="#e4e4e4"/><text x="565.7" y="129" text-anchor="middle" font-size="12" fill="#666666">6 s</text>
-<text x="156" y="30.0" text-anchor="end" fill="#191919" font-weight="600">fast-konno-ohmachi</text><path d="M168 16.0h1.00a1.0 1.0 0 0 1 1.0 1.0v16.0a1.0 1.0 0 0 1 -1.0 1.0h-1.00z" fill="#257de0"/><text x="178.0" y="30.0" fill="#191919" font-weight="600">0.00009 s</text>
-<text x="156" y="64.0" text-anchor="end" fill="#191919">konnoohmachi</text><path d="M168 50.0h289.95a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-289.95z" fill="#b4b4b4"/><text x="470.0" y="64.0" fill="#191919">4.43 s</text>
-<text x="156" y="98.0" text-anchor="end" fill="#191919">pykooh</text><path d="M168 84.0h436.00a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-436.00z" fill="#b4b4b4"/><text x="616.0" y="98.0" fill="#191919">6.64 s</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 172" width="680" role="img" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
+<title>fast-konno-ohmachi: 0.00008 s, konnoohmachi: 4.48 s, pykooh: 6.63 s, obspy: 19.65 s</title>
+<path d="M168.0 8V144" stroke="#e4e4e4"/><text x="168.0" y="163" text-anchor="middle" font-size="12" fill="#666666">0 s</text>
+<path d="M279.9 8V144" stroke="#e4e4e4"/><text x="279.9" y="163" text-anchor="middle" font-size="12" fill="#666666">5 s</text>
+<path d="M391.9 8V144" stroke="#e4e4e4"/><text x="391.9" y="163" text-anchor="middle" font-size="12" fill="#666666">10 s</text>
+<path d="M503.8 8V144" stroke="#e4e4e4"/><text x="503.8" y="163" text-anchor="middle" font-size="12" fill="#666666">15 s</text>
+<text x="156" y="30.0" text-anchor="end" fill="#191919" font-weight="600">fast-konno-ohmachi</text><path d="M168 16.0h1.00a1.0 1.0 0 0 1 1.0 1.0v16.0a1.0 1.0 0 0 1 -1.0 1.0h-1.00z" fill="#257de0"/><text x="178.0" y="30.0" fill="#191919" font-weight="600">0.00008 s</text>
+<text x="156" y="64.0" text-anchor="end" fill="#191919">konnoohmachi</text><path d="M168 50.0h96.37a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-96.37z" fill="#b4b4b4"/><text x="276.4" y="64.0" fill="#191919">4.48 s</text>
+<text x="156" y="98.0" text-anchor="end" fill="#191919">pykooh</text><path d="M168 84.0h144.32a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-144.32z" fill="#b4b4b4"/><text x="324.3" y="98.0" fill="#191919">6.63 s</text>
+<text x="156" y="132.0" text-anchor="end" fill="#191919">obspy</text><path d="M168 118.0h436.00a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-436.00z" fill="#b4b4b4"/><text x="616.0" y="132.0" fill="#191919">19.65 s</text>
 </svg>

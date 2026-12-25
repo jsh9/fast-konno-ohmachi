@@ -5,7 +5,7 @@ Konno-Ohmachi spectral smoothing for Python, written in Rust.
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="demo/benchmark-dark.svg">
-    <img alt="Bar chart of the time to smooth a 15,000-point spectrum: fast-konno-ohmachi 0.00009 s, konnoohmachi 4.43 s, pykooh 6.64 s" src="demo/benchmark-light.svg">
+    <img alt="Bar chart of the time to smooth a 15,000-point spectrum: fast-konno-ohmachi 0.00008 s, konnoohmachi 4.48 s, pykooh 6.63 s, obspy 19.65 s" src="demo/benchmark-light.svg">
   </picture>
 </p>
 
@@ -13,8 +13,9 @@ Konno-Ohmachi spectral smoothing for Python, written in Rust.
   <i>Smoothing a 15,000-point spectrum with the exact window, on one CPU core.</i>
 </p>
 
-- **About 75,000 times faster than [pykooh](https://github.com/arkottke/pykooh)** and 50,000 times faster than [konnoohmachi](https://github.com/HerrMuellerluedenscheid/konnoohmachi) on that spectrum. The gap depends on the length: it is 270 times over pykooh at 500 points, and it keeps growing past 15,000. See [Benchmarks](#benchmarks).
-- **Same results.** All three agree to about 1e-14 of the peak. The speed comes from [a different algorithm](#how-it-works), not from a rougher window.
+- **More than 75,000 times faster than [pykooh](https://github.com/arkottke/pykooh)** on that spectrum, 50,000 times faster than [konnoohmachi](https://github.com/HerrMuellerluedenscheid/konnoohmachi), and 200,000 times faster than [obspy](https://github.com/obspy/obspy). [hvsrpy](https://github.com/jpvantassel/hvsrpy) only has a cut window, for which we are 6,700 times faster.
+- **The gap depends on the length.** It is 270 times over pykooh at 500 points, and it keeps growing past 15,000. See [Benchmarks](#benchmarks).
+- **Same results.** pykooh, konnoohmachi, and obspy agree with it to about 1e-14 of the peak. The speed comes from [a different algorithm](#how-it-works), not from a rougher window.
 - **Wheels** for Linux, macOS, and Windows, on x86-64 and arm64.
 
 ## Background
@@ -86,40 +87,50 @@ Despite its name, `PrecomputedWeights` stores the weight of every (input, output
 
 ## Benchmarks
 
-Times for the spectrum in `demo/`, a ground acceleration recorded during the 2011 Tohoku-Oki earthquake: 15,000 linearly spaced frequencies from 0.0033 to 50 Hz, with a bandwidth of 40. Everything runs on one core of an x86-64 Linux VM (Intel Xeon, 2.8 GHz) with Python 3.13, pykooh 0.5.1, and konnoohmachi 1.0.0. Each time is the best of several runs, and the time numba takes to compile pykooh is left out.
+Times for the spectrum in `demo/`, a ground acceleration recorded during the 2011 Tohoku-Oki earthquake: 15,000 linearly spaced frequencies from 0.0033 to 50 Hz, with a bandwidth of 40. Everything runs on one core of an x86-64 Linux VM (Intel Xeon, 2.8 GHz) with Python 3.13, pykooh 0.5.1, konnoohmachi 1.0.0, obspy 1.5.2, and hvsrpy 2.1.0. Each time is the best of at least three runs, or a single run if it takes more than ten seconds. The time numba takes to compile pykooh and hvsrpy is left out.
 
 ### One spectrum, exact window
 
 The shorter spectra are every 30th, 10th, and 3rd sample of the record.
 
-| Frequencies | fast-konno-ohmachi | konnoohmachi | pykooh | vs konnoohmachi | vs pykooh |
-|---|---|---|---|---|---|
-| 500 | 28.7 µs | 5.18 ms | 7.73 ms | 180x | 270x |
-| 1,500 | 37.0 µs | 45.2 ms | 67.6 ms | 1,200x | 1,800x |
-| 5,000 | 53.5 µs | 500 ms | 739 ms | 9,300x | 14,000x |
-| 15,000 | 87.4 µs | 4.43 s | 6.64 s | 51,000x | 76,000x |
+| Frequencies | fast-konno-ohmachi | konnoohmachi | pykooh | obspy | vs konnoohmachi | vs pykooh | vs obspy |
+|---|---|---|---|---|---|---|---|
+| 500 | 28.5 µs | 5.17 ms | 7.71 ms | 30.2 ms | 180x | 270x | 1,100x |
+| 1,500 | 37.0 µs | 45.1 ms | 67.4 ms | 229 ms | 1,200x | 1,800x | 6,200x |
+| 5,000 | 56.0 µs | 496 ms | 739 ms | 2.34 s | 8,800x | 13,000x | 42,000x |
+| 15,000 | 83.6 µs | 4.48 s | 6.63 s | 19.7 s | 54,000x | 79,000x | 240,000x |
 
-pykooh and konnoohmachi visit every pair of input and output frequency, so ten times as many points take a hundred times as long. For fast-konno-ohmachi they take 2.4 times as long.
+The other libraries visit every pair of input and output frequency, so ten times as many points take about a hundred times as long. For fast-konno-ohmachi they take 2.3 times as long.
+
+With fewer outputs the gap is smaller. At 419 of them, 100 per decade, fast-konno-ohmachi takes 69 µs and pykooh 187 ms, which is 2,700 times as long.
 
 That machine has AVX-512. The same spectrum of 15,000 points takes 106 µs with AVX2 only, and 233 µs with neither. The first call in a process takes about half a millisecond more, mostly to plan an FFT that later calls reuse.
 
-### Other tasks, compared with pykooh
+### One spectrum, cut window
 
-"15,000 outputs" is one per input, and "419 outputs" is 100 per decade. The cached rows compare `PrecomputedWeights` with pykooh's `CachedSmoother`, which stores a dense matrix (1.8 GB for 15,000 outputs) and smooths one spectrum per call.
+This is `method="approx"`, pykooh's `simplified=True`, and the only window hvsrpy has. "15,000 outputs" is one per input, and "419 outputs" is 100 per decade.
+
+| Outputs | fast-konno-ohmachi | pykooh | hvsrpy | vs pykooh | vs hvsrpy |
+|---|---|---|---|---|---|
+| 15,000 | 465 µs | 1.20 s | 3.12 s | 2,600x | 6,700x |
+| 419 | 235 µs | 13.3 ms | 23.3 ms | 57x | 99x |
+
+Below 0.01 Hz, 18 of the 419 outputs have no sample in their window. There hvsrpy gives 0 and pykooh gives NaN, while fast-konno-ohmachi uses the full window. The other outputs of hvsrpy agree to 1e-13 of the peak.
+
+### Many spectra, exact window
+
+`PrecomputedWeights` against pykooh's `CachedSmoother`, which stores a dense matrix (1.8 GB for 15,000 outputs) and smooths one spectrum per call.
 
 | Task | Outputs | fast-konno-ohmachi | pykooh | Speedup |
 |---|---|---|---|---|
-| One spectrum, cut window | 15,000 | 470 µs | 1.18 s | 2,500x |
-| Prepare a cache, exact window | 15,000 | 121 µs | 23.3 s | 190,000x |
-| Cached, 1 spectrum | 15,000 | 44.9 µs | 154 ms | 3,400x |
-| Cached, 64 spectra | 15,000 | 3.95 ms | 9.83 s | 2,500x |
-| One spectrum, exact window | 419 | 68.7 µs | 187 ms | 2,700x |
-| One spectrum, cut window | 419 | 237 µs | 13.3 ms | 56x |
-| Prepare a cache, exact window | 419 | 50.4 µs | 686 ms | 14,000x |
-| Cached, 1 spectrum | 419 | 30.5 µs | 4.42 ms | 140x |
-| Cached, 64 spectra | 419 | 1.94 ms | 283 ms | 150x |
+| Prepare the cache | 15,000 | 122 µs | 22.6 s | 180,000x |
+| 1 spectrum | 15,000 | 45.8 µs | 124 ms | 2,700x |
+| 64 spectra | 15,000 | 3.38 ms | 7.92 s | 2,300x |
+| Prepare the cache | 419 | 53.3 µs | 655 ms | 12,000x |
+| 1 spectrum | 419 | 30.7 µs | 3.27 ms | 110x |
+| 64 spectra | 419 | 1.69 ms | 210 ms | 120x |
 
-`demo/benchmark.py` reproduces both tables and the chart.
+`demo/benchmark.py` reproduces the tables and the chart.
 
 ## How it works
 

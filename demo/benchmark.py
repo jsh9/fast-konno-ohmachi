@@ -1,22 +1,24 @@
 """
-Time fast_konno_ohmachi against pykooh and konnoohmachi.
+Time fast_konno_ohmachi against pykooh, konnoohmachi, obspy and hvsrpy.
 
-    pip install fast-konno-ohmachi pykooh scipy
+    pip install fast-konno-ohmachi pykooh obspy hvsrpy ipython scipy
     pip install git+https://github.com/HerrMuellerluedenscheid/konnoohmachi
-    python demo/benchmark.py          # the first README table, in under a minute
+    python demo/benchmark.py          # the exact window, in about 90 seconds
     python demo/benchmark.py --chart  # the same, and redraws demo/benchmark-*.svg
-    python demo/benchmark.py --tasks  # the second table, in about a minute
+    python demo/benchmark.py --tasks  # the other tables, in about a minute
 
 Every library smooths the Tohoku record in this folder, or every k-th sample
 of it, on one core. Each time is the best of several runs, except where one run
-takes more than ten seconds. pykooh's numba kernel is compiled before anything
-is timed. Every result is compared with fast_konno_ohmachi's.
+takes more than ten seconds. The numba kernels of pykooh and hvsrpy are compiled
+before anything is timed. Every result is compared with fast_konno_ohmachi's.
 
 pykooh's simplified=True cuts the window like method="approx", and
 simplified=False sums over every frequency like method="exact". Its
 CachedSmoother stores the exact window as a dense matrix, one weight per pair,
-and has no batch method. konnoohmachi has the exact window only, and writes
-one output per input.
+and has no batch method. konnoohmachi and obspy have the exact window only, and
+write one output per input. obspy gets normalize=True, which divides by the sum
+of weights as the others do. hvsrpy has the cut window only. It imports IPython
+without installing it.
 """
 
 import argparse
@@ -27,6 +29,8 @@ import konnoohmachi
 import numpy as np
 import pykooh
 import scipy.io as sio
+from hvsrpy.smoothing import konno_and_ohmachi as hvsrpy_smooth
+from obspy.signal.konnoohmachismoothing import konno_ohmachi_smoothing as obspy_smooth
 
 import fast_konno_ohmachi as ko
 
@@ -35,22 +39,24 @@ BANDWIDTH = 40.0
 
 
 def best_time(function, seconds=1.0):
-    """Best run, over at least three and at least `seconds`, but stopping after
-    ten seconds."""
+    """Best run, over at least three and at least `seconds`. One run is enough if
+    it takes more than ten."""
     times = []
     while len(times) < 3 or sum(times) < seconds:
         start = time.perf_counter()
         result = function()
         times.append(time.perf_counter() - start)
-        if sum(times) > 10.0:
+        if times[0] > 10.0:
             break
     return min(times), result
 
 
 def check(ours, theirs):
-    """Raises unless both agree to 1e-11 of the peak. pykooh gives NaN where the
-    window holds less than 0.3 of total weight."""
-    known = np.isfinite(theirs)
+    """Raises unless both agree to 1e-11 of the peak, wherever the other library
+    has a result. pykooh gives NaN where the window holds less than 0.3 of total
+    weight, and hvsrpy gives 0 where it holds no sample. The spectrum is positive,
+    so no other result is 0."""
+    known = np.isfinite(theirs) & (theirs != 0)
     gap = np.max(np.abs(ours[known] - theirs[known])) / np.max(np.abs(ours))
     if not gap < 1e-11:
         raise AssertionError(f"results differ by {gap:.1e} of the peak")
@@ -81,70 +87,95 @@ def table(header, rows):
         print("| " + " | ".join(row) + " |")
 
 
-def one_length(freq, spec):
+def compare(ours, others):
+    """Times for `ours` and for each named function in `others`, whose results
+    have to match."""
+    seconds, result = best_time(ours)
+    times = {"fast-konno-ohmachi": seconds}
+    for name, function in others.items():
+        times[name], theirs = best_time(function)
+        check(result, theirs)
+    return times
+
+
+def comparison_table(label, rows):
+    """Prints one row of times and factors for each `(label, times)`."""
+    names = list(rows[0][1])
+    lines = []
+    for size, times in rows:
+        ours, *others = times.values()
+        factors = [ratio(other, ours) for other in others]
+        lines.append([size, *map(duration, times.values()), *factors])
+    table([label, *names, *(f"vs {name}" for name in names[1:])], lines)
+
+
+def exact_window(freq, spec):
     """Times for the exact window, one output per input."""
-    ours, result = best_time(lambda: ko.smooth(spec, freq, BANDWIDTH))
-    other, theirs = best_time(lambda: konnoohmachi.smooth(freq, spec, BANDWIDTH))
-    check(result, theirs)
-    slowest, theirs = best_time(lambda: pykooh.smooth(freq, freq, spec, BANDWIDTH))
-    check(result, theirs)
-    return {"fast-konno-ohmachi": ours, "konnoohmachi": other, "pykooh": slowest}
+    return compare(
+        lambda: ko.smooth(spec, freq, BANDWIDTH),
+        {
+            "konnoohmachi": lambda: konnoohmachi.smooth(freq, spec, BANDWIDTH),
+            "pykooh": lambda: pykooh.smooth(freq, freq, spec, BANDWIDTH),
+            "obspy": lambda: obspy_smooth(spec, freq, BANDWIDTH, normalize=True),
+        },
+    )
+
+
+def cut_window(freq, spec, outputs):
+    """Times for the cut window at `outputs`."""
+    return compare(
+        lambda: ko.smooth(spec, freq, BANDWIDTH, freq_out=outputs, method="approx"),
+        {
+            "pykooh": lambda: pykooh.smooth(outputs, freq, spec, BANDWIDTH, simplified=True),
+            "hvsrpy": lambda: hvsrpy_smooth(freq, spec[None, :], outputs, BANDWIDTH)[0],
+        },
+    )
 
 
 def by_length(freq, spec):
     """Prints a table over record lengths, and returns the last row's times."""
     rows = []
     for step in (30, 10, 3, 1):
-        times = one_length(freq[::step].copy(), spec[::step].copy())
-        ours, *others = times.values()
-        row = [f"{freq[::step].size:,}", *map(duration, times.values())]
-        rows.append(row + [ratio(other, ours) for other in others])
-    names = list(times)
-    table(["Frequencies", *names, *(f"vs {name}" for name in names[1:])], rows)
+        times = exact_window(freq[::step].copy(), spec[::step].copy())
+        rows.append((f"{freq[::step].size:,}", times))
+    comparison_table("Frequencies", rows)
     return times
 
 
-def one_output_grid(freq, spec, outputs):
-    """Table rows for everything pykooh can do with these outputs."""
+def cached(freq, spec, outputs):
+    """Table rows for many spectra on the same frequencies."""
     rows = []
 
     def add(task, ours, theirs):
         row = (task, f"{outputs.size:,}", duration(ours), duration(theirs), ratio(theirs, ours))
         rows.append(row)
 
-    def smooth(method):
-        ours, result = best_time(
-            lambda: ko.smooth(spec, freq, BANDWIDTH, freq_out=outputs, method=method)
-        )
-        cut = method == "approx"
-        theirs, reference = best_time(
-            lambda: pykooh.smooth(outputs, freq, spec, BANDWIDTH, simplified=cut)
-        )
-        check(result, reference)
-        add(f"One spectrum, {'cut' if cut else 'exact'} window", ours, theirs)
-
-    if outputs is not freq:  # otherwise in the other table
-        smooth("exact")
-    smooth("approx")
     ours, weights = best_time(lambda: ko.PrecomputedWeights(freq, BANDWIDTH, freq_out=outputs))
     theirs, smoother = best_time(lambda: pykooh.CachedSmoother(freq, outputs, BANDWIDTH))
-    add("Prepare a cache, exact window", ours, theirs)
+    add("Prepare the cache", ours, theirs)
     ours, result = best_time(lambda: weights.apply(spec))
     theirs, reference = best_time(lambda: smoother(spec))
     check(result, reference)
-    add("Cached, 1 spectrum", ours, theirs)
+    add("1 spectrum", ours, theirs)
     batch = spec * np.random.default_rng(0).uniform(0.5, 2.0, (64, 1))
     ours, _ = best_time(lambda: weights.apply_many(batch, n_cores=1))
-    add("Cached, 64 spectra", ours, 64 * theirs)
+    add("64 spectra", ours, 64 * theirs)
     return rows
 
 
 def by_task(freq, spec):
-    """Prints a table for the whole record, at all of its frequencies and at 100
+    """Prints tables for the whole record, at all of its frequencies and at 100
     per decade."""
     decades = np.log10(freq[-1] / freq[0])
     log_spaced = np.geomspace(freq[0], freq[-1], int(np.rint(100 * decades)) + 1)
-    rows = one_output_grid(freq, spec, freq) + one_output_grid(freq, spec, log_spaced)
+    grids = (freq, log_spaced)
+    comparison_table("Outputs", [(f"{g.size:,}", cut_window(freq, spec, g)) for g in grids])
+    times = compare(
+        lambda: ko.smooth(spec, freq, BANDWIDTH, freq_out=log_spaced),
+        {"pykooh": lambda: pykooh.smooth(log_spaced, freq, spec, BANDWIDTH)},
+    )
+    comparison_table("Outputs", [(f"{log_spaced.size:,}", times)])
+    rows = cached(freq, spec, freq) + cached(freq, spec, log_spaced)
     table(("Task", "Outputs", "fast-konno-ohmachi", "pykooh", "Speedup"), rows)
 
 
@@ -158,7 +189,7 @@ def draw(times, dark):
     left, top, plot, slot, height = 168, 8, 440, 34, 18
     bottom = top + slot * len(times)
     longest = max(times.values())
-    step = 2 if longest > 4 else 1
+    step = 5 if longest > 10 else 2 if longest > 4 else 1
     scale = plot / longest
     summary = ", ".join(f"{name}: {in_seconds(seconds)}" for name, seconds in times.items())
     parts = [
@@ -199,7 +230,7 @@ def draw(times, dark):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
     parser.add_argument("--chart", action="store_true", help="redraw demo/benchmark-*.svg")
-    parser.add_argument("--tasks", action="store_true", help="compare more tasks with pykooh")
+    parser.add_argument("--tasks", action="store_true", help="compare other tasks instead")
     arguments = parser.parse_args()
 
     data = sio.loadmat(HERE / "spectrum.mat")
@@ -207,6 +238,7 @@ def main():
     spec = np.ravel(data["spec"]).astype(np.float64)
     for simplified in (False, True):
         pykooh.smooth(freq[:10], freq[:10], spec[:10], BANDWIDTH, simplified=simplified)
+    hvsrpy_smooth(freq[:10], spec[None, :10], freq[:10], BANDWIDTH)
 
     if arguments.tasks:
         by_task(freq, spec)
