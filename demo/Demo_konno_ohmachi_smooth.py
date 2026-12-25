@@ -24,14 +24,9 @@ def main():
     spec = np.ravel(data["spec"])
 
     started = time.perf_counter()
-    smoothed = ko.smooth(spec, freq, bandwidth=40, n_cores=1)
-    print(f"Elapsed time (smooth, 1 core): {time.perf_counter() - started:.3f} sec.")
-
-    started = time.perf_counter()
-    parallel = ko.smooth(spec, freq, bandwidth=40, n_cores=None)
-    print(f"Elapsed time (smooth, all cores): {time.perf_counter() - started:.3f} sec.")
-    if not np.allclose(smoothed, parallel):
-        raise AssertionError("n_cores changed the smoothed spectrum")
+    smoothed = ko.smooth(spec, freq, bandwidth=40)
+    elapsed = time.perf_counter() - started
+    print(f"Smoothed {freq.size} points in {elapsed * 1e6:.0f} microseconds.")
 
     weights = ko.PrecomputedWeights(freq, bandwidth=40)
     if not np.allclose(weights.apply(spec), smoothed):

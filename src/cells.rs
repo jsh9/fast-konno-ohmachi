@@ -66,6 +66,7 @@ impl<'a> Axis<'a> {
     }
 
     /// Middle of a run's cell and the scale that maps the cell to `[-1, 1]`.
+    /// The run has to have passed [`Axis::check`].
     #[inline(always)]
     pub unsafe fn frame(&self, run: &Run) -> (f64, f64) {
         let low = *self.edges.get_unchecked(run.cell);

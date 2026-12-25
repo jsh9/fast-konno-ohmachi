@@ -5,7 +5,7 @@ Time fast_konno_ohmachi against pykooh and konnoohmachi.
     pip install git+https://github.com/HerrMuellerluedenscheid/konnoohmachi
     python demo/benchmark.py          # the first README table, in under a minute
     python demo/benchmark.py --chart  # the same, and redraws demo/benchmark-*.svg
-    python demo/benchmark.py --tasks  # the second table, in about 80 seconds
+    python demo/benchmark.py --tasks  # the second table, in about a minute
 
 Every library smooths the Tohoku record in this folder, or every k-th sample
 of it, on one core. Each time is the best of several runs, except where one run
@@ -48,11 +48,11 @@ def best_time(function, seconds=1.0):
 
 
 def check(ours, theirs):
-    """Raises unless both agree to 1e-10 of the peak. pykooh gives NaN where the
+    """Raises unless both agree to 1e-11 of the peak. pykooh gives NaN where the
     window holds less than 0.3 of total weight."""
     known = np.isfinite(theirs)
     gap = np.max(np.abs(ours[known] - theirs[known])) / np.max(np.abs(ours))
-    if not gap < 1e-10:
+    if not gap < 1e-11:
         raise AssertionError(f"results differ by {gap:.1e} of the peak")
 
 
@@ -60,6 +60,12 @@ def duration(seconds):
     for unit, scale in (("s", 1.0), ("ms", 1e3), ("µs", 1e6)):
         if seconds * scale >= 1.0 or unit == "µs":
             return f"{seconds * scale:.3g} {unit}"
+
+
+def in_seconds(seconds):
+    """In the unit of the chart's axis, however small: 0.00009 s."""
+    decimals = max(2, -int(np.floor(np.log10(seconds))))
+    return f"{seconds:.{decimals}f} s"
 
 
 def ratio(slow, fast):
@@ -117,18 +123,19 @@ def one_output_grid(freq, spec, outputs):
         check(result, reference)
         add(f"One spectrum, {'cut' if cut else 'exact'} window", ours, theirs)
 
-    smooth("exact")
+    if outputs is not freq:  # otherwise in the other table
+        smooth("exact")
     smooth("approx")
     ours, weights = best_time(lambda: ko.PrecomputedWeights(freq, BANDWIDTH, freq_out=outputs))
     theirs, smoother = best_time(lambda: pykooh.CachedSmoother(freq, outputs, BANDWIDTH))
-    add("Precompute, exact window", ours, theirs)
+    add("Prepare a cache, exact window", ours, theirs)
     ours, result = best_time(lambda: weights.apply(spec))
     theirs, reference = best_time(lambda: smoother(spec))
     check(result, reference)
-    add("Apply to 1 spectrum", ours, theirs)
+    add("Cached, 1 spectrum", ours, theirs)
     batch = spec * np.random.default_rng(0).uniform(0.5, 2.0, (64, 1))
     ours, _ = best_time(lambda: weights.apply_many(batch, n_cores=1))
-    add("Apply to 64 spectra", ours, 64 * theirs)
+    add("Cached, 64 spectra", ours, 64 * theirs)
     return rows
 
 
@@ -153,7 +160,7 @@ def draw(times, dark):
     longest = max(times.values())
     step = 2 if longest > 4 else 1
     scale = plot / longest
-    summary = ", ".join(f"{name}: {duration(seconds)}" for name, seconds in times.items())
+    summary = ", ".join(f"{name}: {in_seconds(seconds)}" for name, seconds in times.items())
     parts = [
         (
             f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 {bottom + 28}" '
@@ -183,7 +190,7 @@ def draw(times, dark):
             f'<path d="M{left} {y}h{length - r:.2f}a{r} {r} 0 0 1 {r} {r}v{height - 2 * r}'
             f'a{r} {r} 0 0 1 -{r} {r}h-{length - r:.2f}z" fill="{accent if ours else gray}"/>'
             f'<text x="{left + length + 8:.1f}" y="{middle}" fill="{primary}"{weight}>'
-            f"{duration(seconds)}</text>"
+            f"{in_seconds(seconds)}</text>"
         )
     parts.append("</svg>\n")
     return "\n".join(parts)

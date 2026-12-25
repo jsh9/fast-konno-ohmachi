@@ -1,6 +1,21 @@
 # _Fast_ Konno-Ohmachi
 
-Konno-Ohmachi spectral smoothing for Python. The smoother is written in Rust and published as wheels for Linux, macOS, and Windows.
+Konno-Ohmachi spectral smoothing for Python, written in Rust.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="demo/benchmark-dark.svg">
+    <img alt="Bar chart of the time to smooth a 15,000-point spectrum: fast-konno-ohmachi 0.00009 s, konnoohmachi 4.43 s, pykooh 6.64 s" src="demo/benchmark-light.svg">
+  </picture>
+</p>
+
+<p align="center">
+  <i>Smoothing a 15,000-point spectrum with the exact window, on one CPU core.</i>
+</p>
+
+- **About 75,000 times faster than [pykooh](https://github.com/arkottke/pykooh)** and 50,000 times faster than [konnoohmachi](https://github.com/HerrMuellerluedenscheid/konnoohmachi) on that spectrum. The gap depends on the length: it is 270 times over pykooh at 500 points, and it keeps growing past 15,000. See [Benchmarks](#benchmarks).
+- **Same results.** All three agree to about 1e-14 of the peak. The speed comes from [a different algorithm](#how-it-works), not from a rougher window.
+- **Wheels** for Linux, macOS, and Windows, on x86-64 and arm64.
 
 ## Background
 
@@ -38,80 +53,91 @@ smoothed = ko.smooth(signal, freq, bandwidth=40)
 
 `bandwidth` is the Konno-Ohmachi `b`. Lower values smooth more. The default is 40, and any positive finite number is allowed.
 
-`freq` above is `freq_in`: the frequency of each input sample, in hertz. It has to be finite, positive, and strictly increasing. `freq_out` chooses where the smooth is written and defaults to `freq_in`. A shorter `freq_out` does less work.
+`freq` above is `freq_in`: the frequency of each input sample, in hertz. It has to be finite, positive, and strictly increasing, so drop the 0 Hz sample of an FFT first. The spacing can be anything: linear, logarithmic, or irregular. `freq_out` chooses where the smooth is written and defaults to `freq_in`.
 
 ```python
-coarse = np.linspace(freq[0], freq[-1], 400)
+coarse = np.geomspace(freq[0], freq[-1], 400)
 smoothed = ko.smooth(signal, freq, bandwidth=40, freq_out=coarse)
 ```
 
-`method="approx"` (the default) keeps frequencies with `|b log10(f / fc)| <= 3` and evaluates the window with a polynomial. If an output frequency has no input sample in that range, that one output uses the full exact window. `method="exact"` sums the published window over every positive frequency.
-
-`n_cores` is how many cores to use. The default for `smooth` is 1. `None` uses every logical CPU available to the process, which under a container CPU quota can be fewer than the machine has, and a larger value raises `ValueError`. The workers are ordinary threads; they are not pinned to cores.
-
-```python
-smoothed = ko.smooth(signal, freq, bandwidth=40, n_cores=None)
-```
-
-When many spectra share a frequency grid, build the weights once and reuse them:
+When many spectra share their frequencies, prepare once and reuse it:
 
 ```python
 weights = ko.PrecomputedWeights(freq, bandwidth=40)
-first = weights.apply(signal, n_cores=1)
+first = weights.apply(signal)
 
 batch = np.vstack([signal, signal * 0.5])
-many = weights.apply_many(batch)  # n_cores defaults to all logical CPUs
+many = weights.apply_many(batch)
 ```
 
-`PrecomputedWeights` is not callable. `dtype="float32"` (or `np.float32`) stores the cached weights in float32; the arrays returned by `apply` and `apply_many` stay float64. The attributes `freq_in`, `freq_out`, `bandwidth`, `method` and `dtype` read back the constructor arguments, and the object can be pickled or copied, which rebuilds the weights from them.
+Despite its name, `PrecomputedWeights` stores the weight of every (input, output) pair only for short spectra. For longer ones it stores a few numbers per frequency, so its memory grows with the length of the spectrum and not with the square of it. The attributes `freq_in`, `freq_out`, `bandwidth`, and `method` read back the constructor arguments, and the object can be pickled or copied.
 
-With `method="exact"`, `PrecomputedWeights` stores one weight per (input, output) pair: `len(freq_in) * len(freq_out) * 8` bytes, or 4 with `dtype="float32"`. When `freq_out` is `freq_in` (the default) the window is symmetric, so each pair is stored once, `n * (n - 1) / 2` weights for `n` frequencies: 0.9 GB for the 15000-point spectrum in `demo/`. Weights that do not fit raise `MemoryError`, and more than 2**32 - 1 of them raise `ValueError`. For a one-off exact smooth use `smooth(method="exact")`, which stores no weights.
+### Methods
 
-On a log-uniform grid, with `method="approx"` and `freq_out` left as `freq_in`, both paths use a short convolution instead of a weight per output frequency.
+`method="exact"` (the default) sums the published window over every input frequency.
+
+`method="approx"` cuts the window at `|b log10(f / fc)| = 3`, its main lobe, as pykooh does with `simplified=True`. Use it to match results made that way, or to keep a very loud band from leaking into a quiet one far from it. It is slower than `"exact"` on all but short spectra. If an output frequency has no input sample inside the cut, that one output uses the full window.
+
+### Cores
+
+`n_cores` is how many cores a call may use: 1 by default for `smooth` and `apply`, and every available one for `apply_many`. `None` means every logical CPU available to the process, and a larger number raises `ValueError`. A single spectrum shorter than about 50,000 points finishes before a second thread would have started, so it runs on one core whatever `n_cores` says. Results are the same, bit for bit, for any `n_cores`.
 
 `demo/Demo_konno_ohmachi_smooth.py` smooths the spectrum plotted above. Running it needs `scipy` and `matplotlib`.
 
-## Benchmark against pykooh
+## Benchmarks
 
-[pykooh](https://github.com/arkottke/pykooh) 0.5.1 is another Konno-Ohmachi implementation, compiled with numba. The tables below time both libraries on the 15000-point Tohoku spectrum in `demo/` (a linear grid from 0.0033 to 50 Hz) with bandwidth 40. pykooh's `simplified=True` keeps the same `10**(±3/b)` range as `method="approx"` (the "cut window" rows), `simplified=False` sums over every frequency like `method="exact"`, and its `CachedSmoother` plays the role of `PrecomputedWeights(method="exact")`. pykooh has no cached form of the cut window.
+Times for the spectrum in `demo/`, a ground acceleration recorded during the 2011 Tohoku-Oki earthquake: 15,000 linearly spaced frequencies from 0.0033 to 50 Hz, with a bandwidth of 40. Everything runs on one core of an x86-64 Linux VM (Intel Xeon, 2.8 GHz) with Python 3.13, pykooh 0.5.1, and konnoohmachi 1.0.0. Each time is the best of several runs, and the time numba takes to compile pykooh is left out.
 
-Each time is the best of several runs (fast cases repeat for about a second), on a 4-vCPU x86_64 Linux VM with AVX-512, Python 3.13 and NumPy 2.5.4. The tables are one run; repeating it moved individual times by up to about 20 percent, and the ratios in the list below cover every run we made. The 1-CPU columns pin the whole process to one CPU with `taskset -c 0`, which also limits NumPy's BLAS; they are the per-core comparison. `fast-konno-ohmachi` runs with `n_cores=None` throughout.
+### One spectrum, exact window
 
-Output at the 15000 input frequencies:
+The shorter spectra are every 30th, 10th, and 3rd sample of the record.
 
-| Case | pykooh, 1 CPU | fast-konno-ohmachi, 1 CPU | pykooh, 4 CPUs | fast-konno-ohmachi, 4 CPUs |
+| Frequencies | fast-konno-ohmachi | konnoohmachi | pykooh | vs konnoohmachi | vs pykooh |
+|---|---|---|---|---|---|
+| 500 | 28.7 µs | 5.18 ms | 7.73 ms | 180x | 270x |
+| 1,500 | 37.0 µs | 45.2 ms | 67.6 ms | 1,200x | 1,800x |
+| 5,000 | 53.5 µs | 500 ms | 739 ms | 9,300x | 14,000x |
+| 15,000 | 87.4 µs | 4.43 s | 6.64 s | 51,000x | 76,000x |
+
+pykooh and konnoohmachi visit every pair of input and output frequency, so ten times as many points take a hundred times as long. For fast-konno-ohmachi they take 2.4 times as long.
+
+That machine has AVX-512. The same spectrum of 15,000 points takes 106 µs with AVX2 only, and 233 µs with neither. The first call in a process takes about half a millisecond more, mostly to plan an FFT that later calls reuse.
+
+### Other tasks, compared with pykooh
+
+"15,000 outputs" is one per input, and "419 outputs" is 100 per decade. The cached rows compare `PrecomputedWeights` with pykooh's `CachedSmoother`, which stores a dense matrix (1.8 GB for 15,000 outputs) and smooths one spectrum per call.
+
+| Task | Outputs | fast-konno-ohmachi | pykooh | Speedup |
 |---|---|---|---|---|
-| `smooth`, exact window | 7.61 s | 3.49 s | 7.08 s | 0.82 s |
-| `smooth`, cut window | 1.29 s | 243 ms | 1.26 s | 63 ms |
-| Exact weights: build | 37.9 s | 2.16 s | 36.3 s | 2.03 s |
-| Exact weights: apply to 1 spectrum | 154 ms | 109 ms | 40 ms | 34 ms |
-| Exact weights: apply to 64 spectra | 9.92 s | 3.96 s | 2.99 s | 1.16 s |
-| Cut weights: build | n/a | 344 ms | n/a | 364 ms |
-| Cut weights: apply to 64 spectra | n/a | 579 ms | n/a | 141 ms |
+| One spectrum, cut window | 15,000 | 470 µs | 1.18 s | 2,500x |
+| Prepare a cache, exact window | 15,000 | 121 µs | 23.3 s | 190,000x |
+| Cached, 1 spectrum | 15,000 | 44.9 µs | 154 ms | 3,400x |
+| Cached, 64 spectra | 15,000 | 3.95 ms | 9.83 s | 2,500x |
+| One spectrum, exact window | 419 | 68.7 µs | 187 ms | 2,700x |
+| One spectrum, cut window | 419 | 237 µs | 13.3 ms | 56x |
+| Prepare a cache, exact window | 419 | 50.4 µs | 686 ms | 14,000x |
+| Cached, 1 spectrum | 419 | 30.5 µs | 4.42 ms | 140x |
+| Cached, 64 spectra | 419 | 1.94 ms | 283 ms | 150x |
 
-Output at 419 log-spaced frequencies, 100 per decade:
+`demo/benchmark.py` reproduces both tables and the chart.
 
-| Case | pykooh, 1 CPU | fast-konno-ohmachi, 1 CPU | pykooh, 4 CPUs | fast-konno-ohmachi, 4 CPUs |
-|---|---|---|---|---|
-| `smooth`, exact window | 201 ms | 84 ms | 201 ms | 27 ms |
-| `smooth`, cut window | 13.4 ms | 5.2 ms | 13.5 ms | 4.0 ms |
-| Exact weights: build | 928 ms | 99 ms | 971 ms | 96 ms |
-| Exact weights: apply to 1 spectrum | 3.9 ms | 3.5 ms | 1.5 ms | 1.0 ms |
-| Exact weights: apply to 64 spectra | 293 ms | 96 ms | 111 ms | 26 ms |
-| Cut weights: build | n/a | 5.8 ms | n/a | 5.8 ms |
-| Cut weights: apply to 64 spectra | n/a | 8.4 ms | n/a | 2.2 ms |
+## How it works
 
-- **One-shot smoothing** is 2.2 to 5.3 times faster on one CPU and 3.4 to 20 times faster on four, because pykooh's numba kernel runs on one thread.
-- **Building exact weights** is 7 to 18 times faster. On one grid (`freq_out` left as `freq_in`) the window is symmetric, so `PrecomputedWeights` computes and stores each pair once: 0.9 GB instead of pykooh's 1.8 GB dense matrix.
-- **Applying exact weights to one spectrum** was faster in every run, by 1.1 to 1.6 times in the tables. Both libraries are limited by memory bandwidth here, and on one CPU the margin varied between runs from a few percent to about 40 percent. On one grid `fast-konno-ohmachi` reads half the bytes; on the log-spaced outputs both read 50 MB, and the margin comes from streaming four weight rows at once from huge pages.
-- **Applying exact weights to 64 spectra** is 2.3 to 4.3 times faster. `apply_many` reads each weight row once per block of spectra, while pykooh's `CachedSmoother`, which has no batch method, reads the whole matrix once per spectrum.
-- **Results agree** to within 2e-14 of the peak with the exact window and 3e-12 with the cut window. At 42 of the log-spaced outputs (43 with the cut window), all below 0.016 Hz, pykooh returns NaN because the window weights there sum to less than 0.3; `fast-konno-ohmachi` returns a value, falling back to the exact window where the cut window holds no sample.
+With `x = b log10(f)`, every output is a sum of `w(x - y)` times the signal over all samples, where `w(x) = (sin(x) / x)^4`. Computed as written, 15,000 points need 225 million windows, each with a sine. We tried that in Rust, C++, and Numba. With SIMD, and with trigonometric identities in place of the sines, the best version still takes 140 ms on one core. The language is not the bottleneck.
 
-`demo/benchmark_pykooh.py` reproduces these tables; it needs `pykooh` and `scipy`.
+But `w` is band-limited: its Fourier transform is a cubic B-spline that is exactly zero beyond wavenumber 4. So the sum can go through a uniform grid in `x`, as in a [nonuniform FFT](https://en.wikipedia.org/wiki/Non-uniform_discrete_Fourier_transform):
+
+1. spread each sample over the 16 nearest nodes of a grid with a spacing of pi/8;
+2. convolve the grid, which has a few hundred nodes, with a slightly modified window;
+3. read each output from its 16 nearest nodes.
+
+Each sample and each output is visited once, which makes the cost linear. The error of the grid is below the rounding error of float64, so the result is as exact as the direct sum. `src/grid.rs` has the details, including how samples in the same grid cell share their work and why no sample needs a logarithm.
+
+The cut window is not band-limited. `src/sliding.rs` writes it as a sum of eight cosines instead, which slide along the spectrum with running sums.
 
 ## Version 0.2
 
-0.2 replaces the pure-Python implementation. `fast_konno_ohmachi`, `faster_konno_ohmachi`, and `slow_konno_ohmachi` are gone, along with `smooth_coeff`, `progress_bar`, and the even-integer limit on the bandwidth.
+0.2 replaces the pure-Python implementation. `fast_konno_ohmachi`, `faster_konno_ohmachi`, and `slow_konno_ohmachi` are gone, along with `smooth_coeff`, `progress_bar`, and the even-integer limit on the bandwidth. The first two approximated the window; `ko.smooth` computes it exactly. A 15,000-point spectrum that took `fast_konno_ohmachi` 2.2 s takes 0.09 ms.
 
 ```python
 # 0.1

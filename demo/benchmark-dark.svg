@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 138" width="680" role="img" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
-<title>fast-konno-ohmachi: 87.2 µs, konnoohmachi: 4.45 s, pykooh: 6.63 s</title>
+<title>fast-konno-ohmachi: 0.00009 s, konnoohmachi: 4.43 s, pykooh: 6.64 s</title>
 <path d="M168.0 8V110" stroke="#383838"/><text x="168.0" y="129" text-anchor="middle" font-size="12" fill="#9c9c9c">0 s</text>
-<path d="M300.8 8V110" stroke="#383838"/><text x="300.8" y="129" text-anchor="middle" font-size="12" fill="#9c9c9c">2 s</text>
-<path d="M433.5 8V110" stroke="#383838"/><text x="433.5" y="129" text-anchor="middle" font-size="12" fill="#9c9c9c">4 s</text>
-<path d="M566.3 8V110" stroke="#383838"/><text x="566.3" y="129" text-anchor="middle" font-size="12" fill="#9c9c9c">6 s</text>
-<text x="156" y="30.0" text-anchor="end" fill="#efefef" font-weight="600">fast-konno-ohmachi</text><path d="M168 16.0h1.00a1.0 1.0 0 0 1 1.0 1.0v16.0a1.0 1.0 0 0 1 -1.0 1.0h-1.00z" fill="#338ced"/><text x="178.0" y="30.0" fill="#efefef" font-weight="600">87.2 µs</text>
-<text x="156" y="64.0" text-anchor="end" fill="#efefef">konnoohmachi</text><path d="M168 50.0h291.53a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-291.53z" fill="#6b6b6b"/><text x="471.5" y="64.0" fill="#efefef">4.45 s</text>
-<text x="156" y="98.0" text-anchor="end" fill="#efefef">pykooh</text><path d="M168 84.0h436.00a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-436.00z" fill="#6b6b6b"/><text x="616.0" y="98.0" fill="#efefef">6.63 s</text>
+<path d="M300.6 8V110" stroke="#383838"/><text x="300.6" y="129" text-anchor="middle" font-size="12" fill="#9c9c9c">2 s</text>
+<path d="M433.1 8V110" stroke="#383838"/><text x="433.1" y="129" text-anchor="middle" font-size="12" fill="#9c9c9c">4 s</text>
+<path d="M565.7 8V110" stroke="#383838"/><text x="565.7" y="129" text-anchor="middle" font-size="12" fill="#9c9c9c">6 s</text>
+<text x="156" y="30.0" text-anchor="end" fill="#efefef" font-weight="600">fast-konno-ohmachi</text><path d="M168 16.0h1.00a1.0 1.0 0 0 1 1.0 1.0v16.0a1.0 1.0 0 0 1 -1.0 1.0h-1.00z" fill="#338ced"/><text x="178.0" y="30.0" fill="#efefef" font-weight="600">0.00009 s</text>
+<text x="156" y="64.0" text-anchor="end" fill="#efefef">konnoohmachi</text><path d="M168 50.0h289.95a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-289.95z" fill="#6b6b6b"/><text x="470.0" y="64.0" fill="#efefef">4.43 s</text>
+<text x="156" y="98.0" text-anchor="end" fill="#efefef">pykooh</text><path d="M168 84.0h436.00a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-436.00z" fill="#6b6b6b"/><text x="616.0" y="98.0" fill="#efefef">6.64 s</text>
 </svg>

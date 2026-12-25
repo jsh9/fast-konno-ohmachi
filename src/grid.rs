@@ -14,9 +14,9 @@
 //!
 //! The grid step is pi/8, twice as fine as the band limit needs, and the
 //! stencil is 16 nodes wide. The kernel this produces differs from `w` by less
-//! than 1e-15, and that difference decays with distance as fast as `w` does, so
-//! a loud part of the spectrum does not disturb a quiet one far from it. The
-//! truncation error is below float64 rounding.
+//! than 1e-15, which is below float64 rounding. That difference decays with
+//! distance as fast as `w` does, so a loud part of the spectrum does not disturb
+//! a quiet one far from it.
 //!
 //! Two things make it fast. Samples in the same grid cell share their stencil,
 //! and the spreading function is a polynomial of degree 11 inside a cell, so a
@@ -37,10 +37,12 @@ use crate::parallel::{for_each, split_lengths};
 use crate::simd::{multiversion, Isa, Simd};
 use crate::tables::{KERNEL, KERNEL_FAR, KERNEL_NEAR, KERNEL_PERIOD, MOMENTS, SPREAD, STENCIL};
 
-/// Rows of 16 grid nodes convolved directly up to this many nodes, by FFT above.
+/// Grids of up to this many nodes are convolved directly, and longer ones with
+/// the help of an FFT.
 const DIRECT_NODES: usize = 200;
-/// Kernel reach of the direct part when the far part goes through the FFT.
-/// Beyond it `K` is below 1e-5 and so is the rounding error of the FFT.
+/// Nodes on each side that are still convolved directly when an FFT does the
+/// rest. `K` is at most 2e-5 beyond them, so the rounding error of the FFT stays
+/// near 1e-21 of the largest grid value instead of 1e-16.
 pub const NEAR_REACH: usize = 32;
 /// Zeros after the grid and around the near kernel, so vector loops can run
 /// past the last node.
@@ -339,14 +341,14 @@ unsafe fn scatter_body<S: Simd, const Q: usize, const R: usize>(
     for grid in &grids {
         axis.check(usize::MAX, grid.len() + 1 - STENCIL);
     }
+    let origins = grids.map(|grid| grid.as_mut_ptr());
     let vectors = STENCIL / S::N;
     let x = axis.x.as_ptr();
     let powers = &stencil.by_power;
     let one = S::splat(1.0);
     for run in axis.runs {
         let (middle, scale) = axis.frame(run);
-        let nodes: [*mut f64; R] =
-            core::array::from_fn(|r| grids[r].as_ptr().add(run.cell) as *mut f64);
+        let nodes = origins.map(|grid| grid.add(run.cell));
         if run.end - run.start <= S::N / 2 + 1 {
             // Few samples: evaluate the 16 stencil weights of each.
             for j in run.start..run.end {
