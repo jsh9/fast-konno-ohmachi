@@ -35,6 +35,9 @@ DOWNSAMPLED_THRESHOLDS = [
 ]
 
 
+METHODS = ["exact", "approx"]
+
+
 def _accepts_n_cores(n_cores):
     try:
         ko.smooth([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], n_cores=n_cores)
@@ -74,9 +77,9 @@ def _assert_close(expected, actual, thres):
 def _reference(signal, freq_in, freq_out, bandwidth, method):
     """Published window, summed in NumPy.
 
-    ``approx`` keeps samples with ``|b log10(f / fc)| <= 3 + 1e-9``, the same
-    cutoff the convolution kernel uses. An output with no sample in that
-    range uses the full exact window.
+    ``approx`` keeps samples with ``|b log10(f / fc)| <= 3 + 1e-9``, the cutoff
+    the library uses. An output with no sample in that range uses the full
+    exact window.
     """
     signal = np.asarray(signal, dtype=np.float64).ravel()
     freq_in = np.asarray(freq_in, dtype=np.float64).ravel()
@@ -128,29 +131,24 @@ def test_precomputed_weights_match_smooth_for_two_spectra():
         np.testing.assert_allclose(cached, direct, rtol=1e-9, atol=1e-12)
 
 
-def test_precomputed_weights_follow_freq_out():
+@pytest.mark.parametrize("method", METHODS)
+def test_precomputed_weights_follow_freq_out(method):
     spec, freq = _load_spectrum()
     freq_out = freq[::50]
-    direct = ko.smooth(spec, freq, bandwidth=25.5, freq_out=freq_out)
-    weights = ko.PrecomputedWeights(freq, bandwidth=25.5, freq_out=freq_out)
+    direct = ko.smooth(spec, freq, bandwidth=25.5, freq_out=freq_out, method=method)
+    weights = ko.PrecomputedWeights(freq, bandwidth=25.5, freq_out=freq_out, method=method)
     cached = weights.apply(spec)
     assert cached.shape == freq_out.shape
     assert cached.dtype == np.float64
     np.testing.assert_allclose(cached, direct, rtol=1e-9, atol=1e-12)
 
 
-def test_float32_weights_stay_close():
-    spec, freq = _load_spectrum()
-    direct = ko.smooth(spec, freq, bandwidth=40)
-    weights = ko.PrecomputedWeights(freq, bandwidth=40, dtype="float32")
-    cached = weights.apply(spec)
-    np.testing.assert_allclose(cached, direct, rtol=1e-5, atol=1e-8)
-
-
 def test_empty_approx_window_uses_the_exact_sum():
     freq = np.arange(1.0, 11.0)
     freq_out = np.array([1.5, 2.0, 5.5])
-    constant = ko.smooth(np.ones(freq.size), freq, bandwidth=100, freq_out=freq_out)
+    constant = ko.smooth(
+        np.ones(freq.size), freq, bandwidth=100, freq_out=freq_out, method="approx"
+    )
     assert np.isfinite(constant).all()
     np.testing.assert_allclose(constant, 1.0)
 
@@ -169,47 +167,44 @@ def test_empty_approx_window_uses_the_exact_sum():
 def test_window_edge_is_consistent_on_integer_tap_grids(bandwidth):
     freq = np.logspace(0, 2, 201)
     signal = np.sin(np.log(freq)) ** 2 + 0.3
-    direct = ko.smooth(signal, freq, bandwidth=bandwidth)
-    weights = ko.PrecomputedWeights(freq, bandwidth=bandwidth, freq_out=freq[:-1])
+    direct = ko.smooth(signal, freq, bandwidth=bandwidth, method="approx")
+    weights = ko.PrecomputedWeights(
+        freq, bandwidth=bandwidth, freq_out=freq[:-1], method="approx"
+    )
     cached = weights.apply(signal)
     np.testing.assert_allclose(direct[:-1], cached, rtol=1e-12, atol=1e-12)
     reference = _reference(signal, freq, freq, bandwidth, "approx")
     np.testing.assert_allclose(direct, reference, rtol=1e-8, atol=1e-8)
 
 
-CACHE_DTYPES = [("float64", 1e-12), ("float32", 1e-6)]
-
-
-@pytest.mark.parametrize("dtype, rtol", CACHE_DTYPES)
-def test_tiny_bandwidth_on_a_log_grid_averages_every_sample(dtype, rtol):
-    freq = np.array([1.0, 10.0, 100.0])
-    signal = np.array([1.0, 2.0, 3.0])
-    direct = ko.smooth(signal, freq, bandwidth=1e-20)
-    exact = ko.smooth(signal, freq, bandwidth=1e-20, method="exact")
-    assert np.isfinite(direct).all()
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("n", [3, 5000])
+def test_tiny_bandwidth_averages_every_sample(n, method):
+    freq = np.logspace(0, 2, n)
+    signal = np.linspace(1.0, 3.0, n)
+    direct = ko.smooth(signal, freq, bandwidth=1e-20, method=method)
     np.testing.assert_allclose(direct, 2.0, rtol=1e-12)
-    np.testing.assert_allclose(direct, exact, rtol=1e-12)
 
-    weights = ko.PrecomputedWeights(freq, bandwidth=1e-20, dtype=dtype)
-    np.testing.assert_allclose(weights.apply(signal), direct, rtol=rtol)
+    weights = ko.PrecomputedWeights(freq, bandwidth=1e-20, method=method)
+    np.testing.assert_allclose(weights.apply(signal), direct, rtol=1e-12)
     batch = weights.apply_many(np.vstack([signal, signal[::-1]]))
-    np.testing.assert_allclose(batch, np.vstack([direct, direct]), rtol=rtol)
+    np.testing.assert_allclose(batch, np.vstack([direct, direct]), rtol=1e-12)
 
 
 @pytest.mark.parametrize("bandwidth", [1e-20, 0.05, 1.0, 5.0])
 def test_window_wider_than_the_grid_matches_pointwise(bandwidth):
-    # Same log-uniform grid in and out, so smooth takes the convolution path.
     freq = np.logspace(0, 1, 50)
     signal = np.sin(np.log(freq)) ** 2 + 0.3
-    direct = ko.smooth(signal, freq, bandwidth=bandwidth)
+    direct = ko.smooth(signal, freq, bandwidth=bandwidth, method="approx")
     reference = _reference(signal, freq, freq, bandwidth, "approx")
     np.testing.assert_allclose(direct, reference, rtol=1e-8, atol=1e-10)
 
-    pointwise = ko.PrecomputedWeights(freq, bandwidth=bandwidth, freq_out=freq[:-1])
-    np.testing.assert_allclose(direct[:-1], pointwise.apply(signal), rtol=1e-12, atol=1e-12)
-    for dtype, rtol in CACHE_DTYPES:
-        cached = ko.PrecomputedWeights(freq, bandwidth=bandwidth, dtype=dtype)
-        np.testing.assert_allclose(cached.apply(signal), direct, rtol=rtol)
+    fewer = ko.PrecomputedWeights(
+        freq, bandwidth=bandwidth, freq_out=freq[:-1], method="approx"
+    )
+    np.testing.assert_allclose(direct[:-1], fewer.apply(signal), rtol=1e-12, atol=1e-12)
+    cached = ko.PrecomputedWeights(freq, bandwidth=bandwidth, method="approx")
+    np.testing.assert_allclose(cached.apply(signal), direct, rtol=1e-12)
 
 
 def _two_sample_window(bandwidth, method):
@@ -229,20 +224,20 @@ def test_two_close_small_frequencies_keep_their_window(scale, bandwidth, method)
 
     direct = ko.smooth(signal, freq, bandwidth=bandwidth, method=method)
     np.testing.assert_allclose(direct, expected, rtol=1e-9, atol=1e-15)
-    for dtype, rtol in CACHE_DTYPES:
-        weights = ko.PrecomputedWeights(freq, bandwidth=bandwidth, method=method, dtype=dtype)
-        np.testing.assert_allclose(weights.apply(signal), expected, rtol=max(rtol, 1e-9), atol=1e-7)
-        batch = weights.apply_many(np.vstack([signal, signal[::-1]]))
-        np.testing.assert_allclose(
-            batch, np.vstack([expected, expected[::-1]]), rtol=max(rtol, 1e-9), atol=1e-7
-        )
+    weights = ko.PrecomputedWeights(freq, bandwidth=bandwidth, method=method)
+    np.testing.assert_allclose(weights.apply(signal), expected, rtol=1e-9, atol=1e-15)
+    batch = weights.apply_many(np.vstack([signal, signal[::-1]]))
+    np.testing.assert_allclose(
+        batch, np.vstack([expected, expected[::-1]]), rtol=1e-9, atol=1e-15
+    )
 
 
-@pytest.mark.parametrize("method", ["approx", "exact"])
-def test_smoothing_is_invariant_to_frequency_scale(method):
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("n_in, n_out", [(60, 25), (3000, 1000)])
+def test_smoothing_is_invariant_to_frequency_scale(n_in, n_out, method):
     rng = np.random.default_rng(7)
-    freq = np.sort(rng.uniform(0.5, 20.0, 60))
-    freq_out = np.sort(rng.uniform(0.6, 19.0, 25))
+    freq = np.sort(rng.uniform(0.5, 20.0, n_in))
+    freq_out = np.sort(rng.uniform(0.6, 19.0, n_out))
     signal = rng.uniform(0.1, 2.0, freq.size)
     base = ko.smooth(signal, freq, bandwidth=8, freq_out=freq_out, method=method)
     base_same = ko.smooth(signal, freq, bandwidth=8, method=method)
@@ -251,22 +246,10 @@ def test_smoothing_is_invariant_to_frequency_scale(method):
         np.testing.assert_allclose(scaled, base, rtol=1e-9, atol=1e-12)
         same = ko.smooth(signal, freq * scale, bandwidth=8, method=method)
         np.testing.assert_allclose(same, base_same, rtol=1e-9, atol=1e-12)
-        for dtype, rtol in CACHE_DTYPES:
-            weights = ko.PrecomputedWeights(
-                freq * scale, bandwidth=8, freq_out=freq_out * scale, method=method, dtype=dtype
-            )
-            np.testing.assert_allclose(weights.apply(signal), base, rtol=max(rtol, 1e-9))
-
-
-def test_log_grid_is_invariant_to_frequency_scale():
-    freq = np.logspace(0, 2, 120)
-    signal = np.sin(np.log(freq)) ** 2 + 0.3
-    base = ko.smooth(signal, freq, bandwidth=20)
-    for scale in [1e-20, 1e20]:
-        direct = ko.smooth(signal, freq * scale, bandwidth=20)
-        np.testing.assert_allclose(direct, base, rtol=1e-9)
-        pointwise = ko.PrecomputedWeights(freq * scale, bandwidth=20, freq_out=freq[:-1] * scale)
-        np.testing.assert_allclose(pointwise.apply(signal), direct[:-1], rtol=1e-9)
+        weights = ko.PrecomputedWeights(
+            freq * scale, bandwidth=8, freq_out=freq_out * scale, method=method
+        )
+        np.testing.assert_allclose(weights.apply(signal), base, rtol=1e-9)
 
 
 @pytest.mark.parametrize("scale", [1.0, 1e-20])
@@ -279,16 +262,60 @@ def test_single_sample_and_constant_signal_survive_small_frequencies(scale):
         np.testing.assert_allclose(constant, 2.5, rtol=1e-12)
 
 
-def test_log_grid_smooth_matches_precomputed_weights():
+@pytest.mark.parametrize("method", METHODS)
+def test_log_grid_smooth_matches_precomputed_weights(method):
     freq = np.logspace(-2, 2, 500)
     signal = np.sin(np.log(freq)) ** 2 + 0.3
-    direct = ko.smooth(signal, freq, bandwidth=30, method="approx")
-    weights = ko.PrecomputedWeights(freq, bandwidth=30, method="approx")
+    direct = ko.smooth(signal, freq, bandwidth=30, method=method)
+    weights = ko.PrecomputedWeights(freq, bandwidth=30, method=method)
     cached = weights.apply(signal, n_cores=None)
-    np.testing.assert_allclose(cached, direct, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(cached, direct, rtol=1e-11, atol=1e-12)
 
-    reference = _reference(signal, freq, freq, 30, "approx")
-    np.testing.assert_allclose(direct, reference, rtol=1e-6, atol=1e-8)
+    reference = _reference(signal, freq, freq, 30, method)
+    np.testing.assert_allclose(direct, reference, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("bandwidth", [2.0, 20.0, 40.0, 188.5, 1000.0])
+def test_long_record_matches_the_published_sum(bandwidth, method):
+    # The record is long enough for the methods that never visit most pairs.
+    spec, freq = _load_spectrum()
+    pick = np.unique(np.geomspace(1, freq.size, 60).astype(int)) - 1
+    reference = _reference(spec, freq, freq[pick], bandwidth, method)
+    # "approx" expands its window in cosines, to about 1e-12 of the largest
+    # sample in the window, which here is up to 100 times the result.
+    rtol = 1e-11 if method == "exact" else 1e-9
+    for freq_out, chosen in ((None, pick), (freq[pick], slice(None))):
+        direct = ko.smooth(spec, freq, bandwidth, freq_out=freq_out, method=method)
+        np.testing.assert_allclose(direct[chosen], reference, rtol=rtol)
+        weights = ko.PrecomputedWeights(freq, bandwidth, freq_out=freq_out, method=method)
+        np.testing.assert_allclose(weights.apply(spec)[chosen], reference, rtol=rtol)
+
+
+@pytest.mark.parametrize("bandwidth", [40.0, 188.5])
+def test_exact_keeps_quiet_bands_apart_from_loud_ones(bandwidth):
+    freq = np.arange(1, 8001) * 0.005
+    signal = 1.0 / (1.0 + (freq / 0.4) ** 6)
+    pick = np.arange(3, 8000, 401)
+    reference = _reference(signal, freq, freq[pick], bandwidth, "exact")
+    smoothed = ko.smooth(signal, freq, bandwidth, method="exact")
+    np.testing.assert_allclose(smoothed[pick], reference, rtol=1e-9)
+
+
+def test_outputs_far_from_every_sample():
+    freq = np.linspace(1.0, 10.0, 3000)
+    signal = np.cos(freq) + 2.0
+    freq_out = np.geomspace(1e-5, 1e6, 300)
+    for bandwidth in (40.0, 188.5):
+        reference = _reference(signal, freq, freq_out, bandwidth, "exact")
+        for method in METHODS:
+            smoothed = ko.smooth(signal, freq, bandwidth, freq_out=freq_out, method=method)
+            weights = ko.PrecomputedWeights(freq, bandwidth, freq_out=freq_out, method=method)
+            assert np.isfinite(smoothed).all()
+            np.testing.assert_allclose(weights.apply(signal), smoothed, rtol=1e-8)
+        np.testing.assert_allclose(
+            ko.smooth(signal, freq, bandwidth, freq_out=freq_out), reference, rtol=1e-8
+        )
 
 
 def test_exact_matches_published_sum_on_a_short_grid():
@@ -316,24 +343,31 @@ def test_exact_with_freq_out_matches_published_sum():
     np.testing.assert_allclose(batch[1], 2 * reference, rtol=1e-8, atol=1e-10)
 
 
+@pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("n_cores", [TWO_CORES, None])
-def test_n_cores_do_not_change_the_result(n_cores):
+@pytest.mark.parametrize("repeat", [1, 20])
+def test_n_cores_do_not_change_the_result(repeat, n_cores, method):
+    # Only the longer spectrum is enough work for more than one thread.
     spec, freq = _load_spectrum()
-    one = ko.smooth(spec, freq, bandwidth=40, n_cores=1)
-    many = ko.smooth(spec, freq, bandwidth=40, n_cores=n_cores)
+    spec = np.tile(spec, repeat)
+    freq = np.linspace(freq[0], freq[-1], spec.size)
+    one = ko.smooth(spec, freq, bandwidth=40, n_cores=1, method=method)
+    many = ko.smooth(spec, freq, bandwidth=40, n_cores=n_cores, method=method)
     np.testing.assert_array_equal(many, one)
 
-    weights = ko.PrecomputedWeights(freq, bandwidth=40)
+    weights = ko.PrecomputedWeights(freq, bandwidth=40, method=method)
     np.testing.assert_array_equal(
         weights.apply(spec, n_cores=n_cores), weights.apply(spec, n_cores=1)
     )
 
 
+@pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("n_cores", [1, TWO_CORES, None])
-def test_apply_many_matches_row_by_row(n_cores):
+def test_apply_many_matches_row_by_row(n_cores, method):
     spec, freq = _load_spectrum()
-    rows = np.vstack([spec, np.sqrt(spec), spec[::-1], np.full_like(spec, spec.mean())])
-    weights = ko.PrecomputedWeights(freq, bandwidth=40)
+    rows = [spec, np.sqrt(spec), spec[::-1], np.full_like(spec, spec.mean()), 1e30 * spec]
+    rows = np.vstack(rows)
+    weights = ko.PrecomputedWeights(freq, bandwidth=40, method=method)
     batch = weights.apply_many(rows, n_cores=n_cores)
     assert batch.shape == rows.shape
     for row, smoothed in zip(rows, batch):
@@ -345,18 +379,18 @@ def test_apply_many_matches_row_by_row(n_cores):
 
 @pytest.mark.parametrize("n_cores", [TWO_CORES, None])
 @pytest.mark.parametrize("bandwidth", [0.5, 7.0, 40.0])
-def test_log_grid_convolution_is_identical_for_any_worker_count(bandwidth, n_cores):
-    # At bandwidth 0.5 the capped kernel spans the whole grid.
+def test_log_grid_is_identical_for_any_worker_count(bandwidth, n_cores):
     freq = np.logspace(-1, 1, 2001)
     signal = np.sin(3 * np.log(freq)) + 1.5
     serial = ko.smooth(signal, freq, bandwidth, n_cores=1)
     np.testing.assert_array_equal(ko.smooth(signal, freq, bandwidth, n_cores=n_cores), serial)
 
     rows = np.vstack([signal, signal[::-1], 2 * signal])
-    for dtype, rtol in CACHE_DTYPES:
-        weights = ko.PrecomputedWeights(freq, bandwidth, dtype=dtype)
+    for method in METHODS:
+        weights = ko.PrecomputedWeights(freq, bandwidth, method=method)
         cached = weights.apply(signal, n_cores=1)
-        np.testing.assert_allclose(cached, serial, rtol=rtol)
+        serial = ko.smooth(signal, freq, bandwidth, method=method)
+        np.testing.assert_allclose(cached, serial, rtol=1e-11)
         np.testing.assert_array_equal(weights.apply(signal, n_cores=n_cores), cached)
 
         batch = weights.apply_many(rows, n_cores=n_cores)
@@ -376,10 +410,12 @@ def test_endpoints_are_computed():
     assert smoothed[0] > smoothed[1]
 
 
-def test_constant_signal_is_unchanged():
-    freq = np.arange(1, 40, dtype=np.float64)
-    smoothed = ko.smooth(np.full(freq.shape, 3.5), freq, bandwidth=40)
-    np.testing.assert_allclose(smoothed, 3.5, rtol=0, atol=1e-9)
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("n", [40, 20_000])
+def test_constant_signal_is_unchanged(n, method):
+    freq = np.arange(1, n, dtype=np.float64)
+    smoothed = ko.smooth(np.full(freq.shape, 3.5), freq, bandwidth=40, method=method)
+    np.testing.assert_allclose(smoothed, 3.5, rtol=1e-12)
 
 
 def test_column_vectors_are_accepted():
@@ -465,25 +501,23 @@ def test_unusual_array_layouts_match_plain_copies():
 
 def test_precomputed_weights_report_their_parameters():
     _, freq = _load_spectrum()
-    weights = ko.PrecomputedWeights(freq, bandwidth=25.5, freq_out=freq[::50], dtype="float32")
+    weights = ko.PrecomputedWeights(freq, bandwidth=25.5, freq_out=freq[::50])
     assert ko.PrecomputedWeights.__module__ == "fast_konno_ohmachi"
     assert weights.bandwidth == 25.5
-    assert weights.method == "approx"
-    assert weights.dtype == "float32"
+    assert weights.method == "exact"
     np.testing.assert_array_equal(weights.freq_in, freq)
     np.testing.assert_array_equal(weights.freq_out, freq[::50])
-    assert ko.PrecomputedWeights(freq, method="exact").method == "exact"
-    assert ko.PrecomputedWeights(freq).dtype == "float64"
+    assert ko.PrecomputedWeights(freq, method="approx").method == "approx"
     text = repr(weights)
     assert text.startswith("PrecomputedWeights(")
     assert "bandwidth=40.0," in repr(ko.PrecomputedWeights(freq))
     assert "bandwidth=1e-20," in repr(ko.PrecomputedWeights(freq, bandwidth=1e-20))
-    assert "bandwidth=25.5" in text and "method='approx'" in text and "dtype='float32'" in text
+    assert "bandwidth=25.5" in text and "method='exact'" in text
 
 
-@pytest.mark.parametrize("dtype", ["float64", "float32"])
+@pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("grid", ["linear", "log"])
-def test_precomputed_weights_survive_pickle_and_copy(dtype, grid):
+def test_precomputed_weights_survive_pickle_and_copy(method, grid):
     if grid == "linear":
         spec, freq = _load_spectrum()
         freq_out = freq[::7]
@@ -491,7 +525,7 @@ def test_precomputed_weights_survive_pickle_and_copy(dtype, grid):
         freq = np.logspace(-2, 2, 300)
         freq_out = None
         spec = np.sin(np.log(freq)) ** 2 + 0.3
-    weights = ko.PrecomputedWeights(freq, bandwidth=30, freq_out=freq_out, dtype=dtype)
+    weights = ko.PrecomputedWeights(freq, bandwidth=30, freq_out=freq_out, method=method)
     expected = weights.apply(spec)
     clones = [pickle.loads(pickle.dumps(weights)), copy.deepcopy(weights), copy.copy(weights)]
     clones += [
@@ -500,22 +534,9 @@ def test_precomputed_weights_survive_pickle_and_copy(dtype, grid):
     ]
     for clone in clones:
         assert isinstance(clone, ko.PrecomputedWeights)
-        assert clone.dtype == dtype and clone.method == "approx" and clone.bandwidth == 30
+        assert clone.method == method and clone.bandwidth == 30
         np.testing.assert_array_equal(clone.freq_out, weights.freq_out)
         np.testing.assert_array_equal(clone.apply(spec), expected)
-
-
-def test_dtype_accepts_numpy_dtypes():
-    freq = np.arange(1, 8, dtype=np.float64)
-    assert ko.PrecomputedWeights(freq, dtype=np.float32).dtype == "float32"
-    assert ko.PrecomputedWeights(freq, dtype=np.dtype("float64")).dtype == "float64"
-    assert ko.PrecomputedWeights(freq, dtype=float).dtype == "float64"
-    for spelling, name in [("f4", "float32"), ("single", "float32"), ("<f8", "float64"),
-                           ("double", "float64"), ("float", "float64")]:
-        assert ko.PrecomputedWeights(freq, dtype=spelling).dtype == name
-    for bad in (np.float16, "int32", "float16", "not-a-dtype", 5):
-        with pytest.raises(ValueError):
-            ko.PrecomputedWeights(freq, dtype=bad)
 
 
 def test_integer_batches_match_float_batches():
@@ -525,6 +546,7 @@ def test_integer_batches_match_float_batches():
     counts = np.round(rows * 100.0).astype(np.int32)
     np.testing.assert_array_equal(weights.apply_many(counts), weights.apply_many(counts.astype(np.float64)))
     np.testing.assert_array_equal(weights.apply(counts[0]), weights.apply(counts[0].astype(np.float64)))
+
 
 @pytest.mark.parametrize(
     "freq",
@@ -584,17 +606,16 @@ def test_non_integer_n_cores_raise_type_error(n_cores):
             call(n_cores)
 
 
-def test_exact_weights_too_large_raise_before_allocating():
-    # More than 2**32 - 1 stored weights must fail before any is allocated:
-    # 70000 * 69999 on different grids, and 100000 * 99999 / 2 on one grid,
-    # where each pair is stored once.
-    freq = np.linspace(1.0, 2.0, 70_000)
-    same = np.linspace(1.0, 2.0, 100_000)
-    for args in ((freq, {"freq_out": freq[1:]}), (same, {})):
-        grid, extra = args
-        for dtype in ("float64", "float32"):
-            with pytest.raises(ValueError, match=r'smooth\(method="exact"\)'):
-                ko.PrecomputedWeights(grid, bandwidth=40, method="exact", dtype=dtype, **extra)
+def test_exact_weights_for_a_very_long_record():
+    # 200000 frequencies have 2e10 pairs of weights, 160 GB of them. The
+    # smoother must not store or visit them.
+    freq = np.linspace(0.01, 100.0, 200_000)
+    signal = np.cos(freq) + 1.5
+    pick = np.array([0, 1, 57, 3_000, 77_777, 199_999])
+    weights = ko.PrecomputedWeights(freq, bandwidth=40, method="exact")
+    reference = _reference(signal, freq, freq[pick], 40, "exact")
+    np.testing.assert_allclose(weights.apply(signal)[pick], reference, rtol=1e-10)
+    np.testing.assert_allclose(ko.smooth(signal, freq)[pick], reference, rtol=1e-10)
 
 
 @pytest.mark.parametrize("n", [1, 2, 3, 37, 400])
@@ -605,23 +626,19 @@ def test_exact_weights_on_one_grid_match_the_published_sum(n):
     reference = np.vstack([_reference(s, freq, freq, 9.5, "exact") for s in signals])
     weights = ko.PrecomputedWeights(freq, bandwidth=9.5, method="exact")
     batch = weights.apply_many(signals)
-    np.testing.assert_allclose(batch, reference, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(batch, reference, rtol=1e-11, atol=0)
     for row, smoothed in zip(signals, batch):
         np.testing.assert_array_equal(weights.apply(row), smoothed)
         np.testing.assert_allclose(
-            ko.smooth(row, freq, 9.5, method="exact"), smoothed, rtol=1e-12, atol=0
+            ko.smooth(row, freq, 9.5, method="exact"), smoothed, rtol=1e-11, atol=0
         )
-    cheap = ko.PrecomputedWeights(freq, bandwidth=9.5, method="exact", dtype="float32")
-    np.testing.assert_allclose(cheap.apply_many(signals), reference, rtol=2e-6)
 
 
-def test_bad_method_dtype_cores_and_shapes_raise():
+def test_bad_method_cores_and_shapes_raise():
     freq = np.arange(1, 8, dtype=np.float64)
     signal = np.ones_like(freq)
     with pytest.raises(ValueError):
         ko.smooth(signal, freq, method="standard")
-    with pytest.raises(ValueError):
-        ko.PrecomputedWeights(freq, dtype="float16")
     with pytest.raises(ValueError):
         ko.smooth(signal, freq, n_cores=0)
     with pytest.raises(ValueError):

@@ -9,12 +9,18 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyType};
 
 use crate::kernel::{
-    apply_many, apply_plan, bad_core_count, build_plan, parse_dtype, parse_method, resolve_cores,
-    smooth_signal, KernelError, Plan,
+    bad_core_count, parse_method, resolve_cores, smooth_signal, KernelError, Plan,
 };
 
+mod cells;
+mod direct;
+mod far;
+mod grid;
 mod kernel;
+mod parallel;
 mod simd;
+mod sliding;
+mod tables;
 
 /// ``(copyreg.__newobj_ex__, (cls, args, kwargs))`` for ``__reduce__``.
 type Reduce<'py> = (
@@ -86,6 +92,13 @@ fn f64_array_1d<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    // The common case, without the three calls into NumPy: on short spectra
+    // they would take longer than the smoothing.
+    if let Ok(array) = obj.cast::<PyArray1<f64>>() {
+        if array.is_c_contiguous() && array.data().is_aligned() {
+            return Ok(array.clone());
+        }
+    }
     f64_array(py, obj, true)?
         .cast_into::<PyArray1<f64>>()
         .map_err(unreadable)
@@ -103,15 +116,6 @@ fn f64_array_2d<'py>(
         ));
     }
     array.cast_into::<PyArray2<f64>>().map_err(unreadable)
-}
-
-/// Owned copy of a 1-D array, for values the plan keeps.
-fn as_f64_vec(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
-    f64_array_1d(py, obj)?.to_vec().map_err(unreadable)
-}
-
-fn vector_out(py: Python<'_>, data: Vec<f64>) -> Bound<'_, PyArray1<f64>> {
-    PyArray1::from_vec(py, data)
 }
 
 /// Hand the result to NumPy without copying it.
@@ -139,18 +143,18 @@ fn matrix_out(
 ///     Konno-Ohmachi bandwidth ``b``. Lower values smooth more. Default is 40.
 /// freq_out : array-like, optional
 ///     Frequencies at which to write the smooth. Defaults to ``freq_in``.
-/// method : {"approx", "exact"}, optional
-///     ``"approx"`` keeps frequencies with ``|b log10(f / fc)| <= 3`` and
-///     evaluates the window with a polynomial. An output frequency with no
-///     input sample in that range uses the full exact window instead.
-///     ``"exact"`` sums the published window over every positive frequency.
-///     Default is ``"approx"``.
+/// method : {"exact", "approx"}, optional
+///     ``"exact"`` sums the published window over every input frequency.
+///     ``"approx"`` cuts the window at ``|b log10(f / fc)| = 3``, its main
+///     lobe, as some other implementations do. It is not faster. An output
+///     frequency with no input sample inside the cut uses the full window
+///     instead. Default is ``"exact"``.
 /// n_cores : int or None, optional
 ///     How many cores to use. ``None`` uses every logical CPU available to
 ///     the process. A value below 1 or above that count raises
 ///     ``ValueError``. Default is 1.
 #[pyfunction]
-#[pyo3(signature = (signal, freq_in, bandwidth=40.0, *, freq_out=None, method="approx", n_cores=1))]
+#[pyo3(signature = (signal, freq_in, bandwidth=40.0, *, freq_out=None, method="exact", n_cores=1))]
 fn smooth<'py>(
     py: Python<'py>,
     signal: &Bound<'py, PyAny>,
@@ -160,78 +164,69 @@ fn smooth<'py>(
     method: &str,
     #[pyo3(from_py_with = n_cores_arg)] n_cores: Option<isize>,
 ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-    let signal = f64_array_1d(py, signal)?;
-    let signal = signal.readonly();
+    let signal = f64_array_1d(py, signal)?.readonly();
     let signal = signal.as_slice().map_err(unreadable)?;
-    let freq_in = as_f64_vec(py, freq_in)?;
-    let freq_out = match freq_out {
-        Some(values) => as_f64_vec(py, values)?,
-        None => freq_in.clone(),
+    let freq_in = f64_array_1d(py, freq_in)?.readonly();
+    let freq_in = freq_in.as_slice().map_err(unreadable)?;
+    let freq_out = freq_out
+        .map(|values| f64_array_1d(py, values))
+        .transpose()?
+        .map(|values| values.readonly());
+    let freq_out = match &freq_out {
+        Some(values) => values.as_slice().map_err(unreadable)?,
+        None => freq_in,
     };
     let method = parse_method(method).map_err(kernel_error)?;
     let n_cores = resolve_cores(n_cores).map_err(kernel_error)?;
     let smoothed = py
-        .detach(|| smooth_signal(&freq_in, &freq_out, signal, bandwidth, method, n_cores))
+        .detach(|| smooth_signal(freq_in, freq_out, signal, bandwidth, method, n_cores))
         .map_err(kernel_error)?;
-    Ok(vector_out(py, smoothed))
+    Ok(PyArray1::from_vec(py, smoothed))
 }
 
-/// ``dtype`` as NumPy spells it: ``"float32"`` for ``np.float32``, a dtype
-/// object, or the string itself. ``None`` is ``"float64"``.
-fn dtype_name(py: Python<'_>, dtype: Option<&Bound<'_, PyAny>>) -> PyResult<String> {
-    let Some(dtype) = dtype else {
-        return Ok("float64".to_string());
-    };
-    // Strings go through NumPy too, so "f4", "single" and np.float32 agree.
-    let numpy = py.import("numpy")?;
-    let dtype = numpy
-        .call_method1("dtype", (dtype,))
-        .map_err(|_| value_error("dtype must be \"float64\" or \"float32\""))?;
-    dtype.getattr("name")?.extract()
-}
-
-/// Weights of the Konno-Ohmachi window for one frequency grid.
+/// Everything about Konno-Ohmachi smoothing that depends only on the frequencies.
 ///
 /// Build this once when many spectra share ``freq_in``, ``freq_out``, and
-/// ``bandwidth``. :meth:`apply` and :meth:`apply_many` only multiply those
-/// stored weights. An ``"approx"`` frequency with no input sample inside the
-/// cutoff stores the full exact window for that row.
+/// ``bandwidth``. :meth:`apply` then skips that part, and :meth:`apply_many`
+/// smooths a whole batch. Results equal those of :func:`smooth` up to rounding.
 ///
-/// ``dtype`` is ``"float64"`` or ``"float32"``, as a string or a NumPy dtype,
-/// and sets the precision of the stored weights; results stay float64. The
-/// attributes ``freq_in``, ``freq_out``, ``bandwidth``, ``method`` and
-/// ``dtype`` read back the constructor arguments, and the object pickles and
-/// copies by rebuilding from them.
-#[pyclass(name = "PrecomputedWeights", module = "fast_konno_ohmachi")]
+/// Short spectra store the weight of every (input, output) pair. Longer ones
+/// store a few values per frequency, so memory grows with ``len(freq_in) +
+/// len(freq_out)``, not with their product.
+///
+/// The attributes ``freq_in``, ``freq_out``, ``bandwidth`` and ``method`` read
+/// back the constructor arguments, and the object pickles and copies by
+/// rebuilding from them.
+#[pyclass(name = "PrecomputedWeights", module = "fast_konno_ohmachi", frozen)]
 struct PrecomputedWeights {
-    plan: Arc<Plan>,
+    plan: Plan,
 }
 
 #[pymethods]
 impl PrecomputedWeights {
     #[new]
-    #[pyo3(signature = (freq_in, bandwidth=40.0, *, freq_out=None, method="approx", dtype=None))]
+    #[pyo3(signature = (freq_in, bandwidth=40.0, *, freq_out=None, method="exact"))]
     fn new(
         py: Python<'_>,
         freq_in: &Bound<'_, PyAny>,
         bandwidth: f64,
         freq_out: Option<&Bound<'_, PyAny>>,
         method: &str,
-        dtype: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
-        let freq_in = as_f64_vec(py, freq_in)?;
+        let read = |values: &Bound<'_, PyAny>| -> PyResult<Arc<[f64]>> {
+            let values = f64_array_1d(py, values)?.readonly();
+            Ok(values.as_slice().map_err(unreadable)?.into())
+        };
+        let freq_in = read(freq_in)?;
         let freq_out = match freq_out {
-            Some(values) => as_f64_vec(py, values)?,
-            None => freq_in.clone(),
+            Some(values) => read(values)?,
+            None => Arc::clone(&freq_in),
         };
         let method = parse_method(method).map_err(kernel_error)?;
-        let dtype = parse_dtype(&dtype_name(py, dtype)?).map_err(kernel_error)?;
         let plan = py
-            .detach(move || build_plan(freq_in, freq_out, bandwidth, method, dtype))
+            .detach(move || Plan::new(freq_in, freq_out, bandwidth, method))
             .map_err(kernel_error)?;
-        Ok(Self {
-            plan: Arc::new(plan),
-        })
+        Ok(Self { plan })
     }
 
     /// Frequency of each input sample, in hertz.
@@ -258,20 +253,13 @@ impl PrecomputedWeights {
         self.plan.method.name()
     }
 
-    /// ``"float64"`` or ``"float32"``: the precision of the stored weights.
-    #[getter]
-    fn dtype(&self) -> &'static str {
-        self.plan.dtype.name()
-    }
-
     fn __repr__(&self) -> String {
         format!(
-            "PrecomputedWeights(n_in={}, n_out={}, bandwidth={:?}, method='{}', dtype='{}')",
+            "PrecomputedWeights(n_in={}, n_out={}, bandwidth={:?}, method='{}')",
             self.plan.freq_in.len(),
             self.plan.freq_out.len(),
             self.plan.bandwidth,
-            self.method(),
-            self.dtype()
+            self.method()
         )
     }
 
@@ -281,17 +269,16 @@ impl PrecomputedWeights {
     /// protocol, 0 and 1 included.
     fn __reduce__<'py>(slf: &Bound<'py, Self>) -> PyResult<Reduce<'py>> {
         let py = slf.py();
-        let this = slf.borrow();
+        let this = slf.get();
         let kwargs = PyDict::new(py);
         kwargs.set_item("freq_out", this.freq_out(py))?;
         kwargs.set_item("method", this.method())?;
-        kwargs.set_item("dtype", this.dtype())?;
         let rebuild = py.import("copyreg")?.getattr("__newobj_ex__")?;
         let args = (this.freq_in(py), this.plan.bandwidth);
         Ok((rebuild, (slf.get_type(), args, kwargs)))
     }
 
-    /// Apply the stored weights to one spectrum.
+    /// Smooth one spectrum.
     #[pyo3(signature = (signal, n_cores=1))]
     fn apply<'py>(
         &self,
@@ -299,18 +286,16 @@ impl PrecomputedWeights {
         signal: &Bound<'py, PyAny>,
         #[pyo3(from_py_with = n_cores_arg)] n_cores: Option<isize>,
     ) -> PyResult<Bound<'py, PyArray1<f64>>> {
-        let signal = f64_array_1d(py, signal)?;
-        let signal = signal.readonly();
+        let signal = f64_array_1d(py, signal)?.readonly();
         let signal = signal.as_slice().map_err(unreadable)?;
         let n_cores = resolve_cores(n_cores).map_err(kernel_error)?;
-        let plan = Arc::clone(&self.plan);
         let smoothed = py
-            .detach(|| apply_plan(&plan, signal, n_cores))
+            .detach(|| self.plan.apply(signal, n_cores))
             .map_err(kernel_error)?;
-        Ok(vector_out(py, smoothed))
+        Ok(PyArray1::from_vec(py, smoothed))
     }
 
-    /// Apply the stored weights to a batch of spectra.
+    /// Smooth a batch of spectra.
     ///
     /// ``signals`` has shape ``(n_records, n_freq)``. ``n_cores`` defaults to
     /// every logical CPU available to the process. A value below 1 or above
@@ -332,10 +317,9 @@ impl PrecomputedWeights {
             signals.as_slice().map_err(unreadable)?
         };
         let n_cores = resolve_cores(n_cores).map_err(kernel_error)?;
-        let plan = Arc::clone(&self.plan);
-        let n_out = plan.freq_out.len();
+        let n_out = self.plan.freq_out.len();
         let smoothed = py
-            .detach(|| apply_many(&plan, signals, rows, cols, n_cores))
+            .detach(|| self.plan.apply_many(signals, rows, cols, n_cores))
             .map_err(kernel_error)?;
         matrix_out(py, smoothed, rows, n_out)
     }
