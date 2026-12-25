@@ -585,7 +585,7 @@ mod tests {
                     let thin = plan.smooth(&freq_in, freq_out, &signals[0], &mut out, 1);
                     let mut threaded = vec![0.0; freq_out.len()];
                     plan.smooth(&freq_in, freq_out, &signals[0], &mut threaded, 3);
-                    let positions = Positions::new(isa, &freq_in, freq_out, bandwidth);
+                    let positions = Positions::new(isa, &freq_in, freq_out, bandwidth, (0, n));
                     for (c, &fc) in freq_out.iter().enumerate() {
                         let (from, to) = (plan.low[c], plan.high[c]);
                         if from == to {

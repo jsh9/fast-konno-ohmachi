@@ -337,8 +337,9 @@ impl<'a> Problem<'a> {
         }
     }
 
-    fn positions(&self) -> Positions {
-        Positions::new(self.isa, self.freq_in, self.freq_out, self.bandwidth)
+    fn positions(&self, samples: (usize, usize)) -> Positions {
+        let (freq_in, freq_out) = (self.freq_in, self.freq_out);
+        Positions::new(self.isa, freq_in, freq_out, self.bandwidth, samples)
     }
 
     /// Weighted means by direct sums, at the outputs `(c, from, to)` over the
@@ -351,7 +352,10 @@ impl<'a> Problem<'a> {
         out: &mut [f64],
         workers: usize,
     ) -> Result<(), KernelError> {
-        let positions = self.positions();
+        // Often a few outputs that see few samples: do not visit the others.
+        let first = outputs.iter().map(|&(_, from, _)| from).min().unwrap_or(0);
+        let end = outputs.iter().map(|&(_, _, to)| to).max().unwrap_or(0);
+        let positions = self.positions((first, end));
         let mut means = vec![0.0; outputs.len()];
         let grain = outputs.len().div_ceil(8 * workers).max(1);
         let tasks = outputs.chunks(grain).zip(means.chunks_mut(grain)).collect();
@@ -486,7 +490,7 @@ impl Rows {
         window: Window,
         range: impl Fn(usize) -> (usize, usize),
     ) -> Result<Self, KernelError> {
-        let positions = problem.positions();
+        let positions = problem.positions((0, problem.freq_in.len()));
         let count: usize = (0..problem.freq_out.len())
             .map(|c| range(c).1 - range(c).0)
             .sum();

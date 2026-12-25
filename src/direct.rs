@@ -11,6 +11,8 @@ use crate::simd::{multiversion, Isa, Simd};
 /// their rounding errors, small. It is a power of two, which divides exactly.
 pub struct Positions {
     x: Vec<f64>,
+    /// The sample `x` starts at.
+    first: usize,
     bandwidth: f64,
     reference: f64,
     /// Beyond this many turns the vector kernels cannot reduce the sine.
@@ -28,16 +30,25 @@ pub enum Window {
 }
 
 impl Positions {
-    pub fn new(isa: Isa, freq_in: &[f64], freq_out: &[f64], bandwidth: f64) -> Self {
+    /// Positions of the samples `first..end`, the only ones later calls may
+    /// name.
+    pub fn new(
+        isa: Isa,
+        freq_in: &[f64],
+        freq_out: &[f64],
+        bandwidth: f64,
+        (first, end): (usize, usize),
+    ) -> Self {
         let low = freq_in[0].min(freq_out[0]);
         let high = freq_in[freq_in.len() - 1].max(freq_out[freq_out.len() - 1]);
         let middle = 0.5 * (low.log2() + high.log2());
         let reference = middle.round().exp2();
         Positions {
-            x: freq_in
+            x: freq_in[first..end]
                 .iter()
                 .map(|f| bandwidth * (f / reference).log10())
                 .collect(),
+            first,
             bandwidth,
             reference,
             huge: bandwidth * (high.log10() - low.log10()) > 1e12,
@@ -52,7 +63,8 @@ impl Positions {
     /// `(sum of weight * signal, sum of weight)` at output frequency `fc` over
     /// the samples `from..to`.
     pub fn sum(&self, window: Window, fc: f64, signal: &[f64], from: usize, to: usize) -> [f64; 2] {
-        let (x, signal) = (&self.x[from..to], &signal[from..to]);
+        let x = &self.x[from - self.first..to - self.first];
+        let signal = &signal[from..to];
         let y = self.of(fc);
         match window {
             Window::Exact if self.huge => {
@@ -71,7 +83,7 @@ impl Positions {
 
     /// The weights of the samples `from..to` at output frequency `fc`.
     pub fn weights(&self, window: Window, fc: f64, from: usize, to: usize, weights: &mut [f64]) {
-        let x = &self.x[from..to];
+        let x = &self.x[from - self.first..to - self.first];
         let y = self.of(fc);
         match window {
             Window::Exact if self.huge => {
