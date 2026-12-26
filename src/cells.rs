@@ -289,6 +289,9 @@ unsafe fn find_runs_body<S: Simd>(x: &[f64], edges: &[f64], runs: &mut Vec<Run>)
                 j += S::N;
             }
         }
+        // Ascending values always get here with `j > start`. Another thread that
+        // writes to the array meanwhile must not make this loop forever.
+        j = j.max(start + 1);
         runs.push(Run {
             cell,
             start,

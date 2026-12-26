@@ -30,6 +30,7 @@
 // compiler unrolls.
 #![allow(clippy::needless_range_loop)]
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cells::{Axis, Cells, Run};
@@ -115,12 +116,12 @@ impl Stencil {
 /// Samples per task when scattering or gathering on several threads.
 const GRAIN: usize = 1 << 16;
 
-/// Ranges of runs that hold about [`GRAIN`] values each.
-fn tasks(runs: &[Run]) -> Vec<(usize, usize)> {
+/// Ranges of runs that hold about `grain` values each.
+fn tasks(runs: &[Run], grain: usize) -> Vec<(usize, usize)> {
     let mut tasks = Vec::new();
     let mut from = 0;
     for (i, run) in runs.iter().enumerate() {
-        if i + 1 == runs.len() || run.end - runs[from].start >= GRAIN {
+        if i + 1 == runs.len() || run.end - runs[from].start >= grain {
             tasks.push((from, i + 1));
             from = i + 1;
         }
@@ -132,29 +133,65 @@ fn tasks(runs: &[Run]) -> Vec<(usize, usize)> {
 pub struct Grid {
     cells: Cells,
     stencil: Box<Stencil>,
-    /// Grid nodes the outputs read: `rows.0..rows.1`.
-    rows: (usize, usize),
+    /// Ranges of grid nodes that the outputs read.
+    rows: Vec<(usize, usize)>,
+    /// What is convolved directly: the kernel within `reach` nodes.
+    kernel: Cow<'static, [f64]>,
+    reach: usize,
     far: Option<Arc<FarField>>,
+    /// Values per task.
+    grain: usize,
     isa: Isa,
 }
 
+/// The nodes that `runs` read, as ranges that do not touch.
+fn rows(runs: &[Run]) -> Vec<(usize, usize)> {
+    let mut rows: Vec<(usize, usize)> = Vec::new();
+    for run in runs {
+        match rows.last_mut() {
+            Some(last) if run.cell <= last.1 => last.1 = run.cell + STENCIL,
+            _ => rows.push((run.cell, run.cell + STENCIL)),
+        }
+    }
+    rows
+}
+
 impl Grid {
-    /// `cells` has steps of [`crate::tables::STEP`].
-    pub fn new(isa: Isa, cells: Cells) -> Self {
-        let outputs = cells.output(&[]).runs;
-        let rows = (outputs[0].cell, outputs[outputs.len() - 1].cell + STENCIL);
+    /// `cells` has steps of [`crate::tables::STEP`]. Without `fft`, the time per
+    /// node that an output reads grows with the length of the grid, but the
+    /// smallest sums of weights stay accurate.
+    pub fn new(isa: Isa, cells: Cells, fft: bool) -> Self {
         let nodes = cells.count() + STENCIL - 1;
+        let long = nodes > DIRECT_NODES;
+        let (kernel, reach) = match (long, fft) {
+            (false, _) => (Cow::Borrowed(full_kernel()), usize::MAX),
+            (true, true) => (Cow::Borrowed(near_kernel()), NEAR_REACH),
+            (true, false) => (
+                Cow::Owned(centered_kernel(nodes + PADDING, usize::MAX)),
+                usize::MAX,
+            ),
+        };
         Grid {
             stencil: Box::new(Stencil::new(&cells)),
-            rows,
-            far: (nodes > DIRECT_NODES).then(|| FarField::new(nodes)),
+            rows: rows(cells.output(&[]).runs),
+            kernel,
+            reach,
+            far: (long && fft).then(|| FarField::new(nodes)),
+            // Every task scatters to a grid of its own. Together they must not
+            // take more memory than the samples do.
+            grain: GRAIN.max(nodes),
             isa,
             cells,
         }
     }
 
+    /// Whether an FFT does part of the convolution.
+    pub fn uses_fft(&self) -> bool {
+        self.far.is_some()
+    }
+
     /// Weighted mean of `signal` at every output, into `out`. Returns the
-    /// smallest sum of weights.
+    /// smallest sum of weights, and the nodes that [`Grid::read_weights`] takes.
     pub fn smooth(
         &self,
         freq_in: &[f64],
@@ -162,7 +199,7 @@ impl Grid {
         signal: &[f64],
         out: &mut [f64],
         workers: usize,
-    ) -> f64 {
+    ) -> (f64, Vec<f64>) {
         let [total, weight] = self.nodes(scatter_weighted, freq_in, [signal], workers);
         let least = Mutex::new(f64::INFINITY);
         self.gather(freq_out, out, workers, |axis, piece| {
@@ -170,7 +207,7 @@ impl Grid {
             let mut least = least.lock().expect("smallest weight");
             *least = least.min(found);
         });
-        least.into_inner().expect("smallest weight")
+        (least.into_inner().expect("smallest weight"), weight)
     }
 
     /// Calls `read` for pieces of the output axis with their part of `out`.
@@ -182,7 +219,7 @@ impl Grid {
         read: impl Fn(Axis<'_>, &mut [f64]) + Sync,
     ) {
         let output = self.cells.output(freq_out);
-        let ranges = tasks(output.runs);
+        let ranges = tasks(output.runs, self.grain);
         let lengths = ranges
             .iter()
             .map(|&(a, b)| output.runs[b - 1].end - output.runs[a].start);
@@ -197,6 +234,11 @@ impl Grid {
     /// The sum of weights at every output.
     pub fn weights(&self, freq_in: &[f64], freq_out: &[f64]) -> Vec<f64> {
         let [weight] = self.nodes(scatter_ones, freq_in, [], 1);
+        self.read_weights(&weight, freq_out)
+    }
+
+    /// The sum of weights at every output, from the nodes that hold them.
+    pub fn read_weights(&self, weight: &[f64], freq_out: &[f64]) -> Vec<f64> {
         let mut sums = vec![0.0; freq_out.len()];
         let ones = vec![1.0; freq_out.len()];
         let output = self.cells.output(freq_out);
@@ -204,7 +246,7 @@ impl Grid {
             self.isa,
             output,
             &self.stencil,
-            [&weight],
+            [weight],
             &ones,
             [&mut sums],
         );
@@ -251,7 +293,7 @@ impl Grid {
     ) -> [Vec<f64>; R] {
         let width = self.cells.count() + STENCIL - 1 + PADDING;
         let input = self.cells.input(freq_in);
-        let ranges = tasks(input.runs);
+        let ranges = tasks(input.runs, self.grain);
         let mut parts: Vec<[Vec<f64>; R]> = ranges
             .iter()
             .map(|_| core::array::from_fn(|_| vec![0.0; width]))
@@ -284,26 +326,12 @@ impl Grid {
 
     fn convolve(&self, source: &[f64]) -> Vec<f64> {
         let mut target = vec![0.0; source.len()];
-        match &self.far {
-            None => convolve_rows(
-                self.isa,
-                full_kernel(),
-                usize::MAX,
-                source,
-                &mut target,
-                self.rows,
-            ),
-            Some(far) => {
-                far.apply(source, &mut target);
-                convolve_rows(
-                    self.isa,
-                    near_kernel(),
-                    NEAR_REACH,
-                    source,
-                    &mut target,
-                    self.rows,
-                );
-            }
+        if let Some(far) = &self.far {
+            far.apply(source, &mut target);
+        }
+        for &rows in &self.rows {
+            let (kernel, reach) = (&self.kernel[..], self.reach);
+            convolve_rows(self.isa, kernel, reach, source, &mut target, rows);
         }
         target
     }
@@ -720,11 +748,11 @@ mod tests {
         }
     }
 
-    fn grid(isa: Isa, freq_in: &[f64], freq_out: &[f64], bandwidth: f64) -> Grid {
+    fn grid(isa: Isa, freq_in: &[f64], freq_out: &[f64], bandwidth: f64, fft: bool) -> Grid {
         let count = cell_count(freq_in, freq_out, bandwidth, STEP) as usize;
         let same = freq_in == freq_out;
         let cells = Cells::new(isa, freq_in, freq_out, bandwidth, STEP, count, same);
-        Grid::new(isa, cells)
+        Grid::new(isa, cells, fft)
     }
 
     #[test]
@@ -756,13 +784,34 @@ mod tests {
             for bandwidth in [0.7, 4.0, 5.0, 40.0, 188.5] {
                 let freq_out: Vec<f64> = (0..400).map(|i| 0.01 * 1.0233f64.powi(i)).collect();
                 for freq in [0.01, 0.537, 93.7] {
-                    let sums = grid(isa, &[freq], &freq_out, bandwidth).weights(&[freq], &freq_out);
+                    let grid = grid(isa, &[freq], &freq_out, bandwidth, true);
+                    let sums = grid.weights(&[freq], &freq_out);
                     for (&f, &sum) in freq_out.iter().zip(&sums) {
                         let x = bandwidth * (f / freq).log10();
                         let tolerance = 1e-15 + 4e-16 * bandwidth;
                         let error = (sum - window(x)).abs();
                         assert!(error < tolerance, "{isa:?} b={bandwidth} f={f}: {error:e}");
                     }
+                }
+            }
+        }
+    }
+
+    /// Without an FFT, the error shrinks with distance like the window does.
+    #[test]
+    fn the_whole_kernel_is_accurate_far_away() {
+        for isa in Isa::all() {
+            for bandwidth in [40.0, 188.5, 2000.0] {
+                let freq_out: Vec<f64> = (0..400).map(|i| 1.0233f64.powi(i)).collect();
+                let grid = grid(isa, &[1.0], &freq_out, bandwidth, false);
+                assert!(!grid.uses_fft() && grid.cells.count() > DIRECT_NODES);
+                let sums = grid.weights(&[1.0], &freq_out);
+                for (&f, &sum) in freq_out.iter().zip(&sums) {
+                    let x = bandwidth * f.log10();
+                    // The second part is the rounding of `x` itself.
+                    let tolerance = (1e-13 + 1e-15 * bandwidth) * x.max(1.0).powi(-4);
+                    let error = (sum - window(x)).abs();
+                    assert!(error < tolerance, "{isa:?} b={bandwidth} f={f}: {error:e}");
                 }
             }
         }
@@ -775,8 +824,8 @@ mod tests {
         let a: Vec<f64> = (0..n).map(|i| 1.0 + ((i * 7919) % 1009) as f64).collect();
         let b: Vec<f64> = a.iter().rev().map(|v| v.sqrt()).collect();
         for isa in Isa::all() {
-            let grid = grid(isa, &freq, &freq, 40.0);
-            assert!(tasks(grid.cells.input(&freq).runs).len() > 1);
+            let grid = grid(isa, &freq, &freq, 40.0, true);
+            assert!(tasks(grid.cells.input(&freq).runs, grid.grain).len() > 1);
             let mut one = vec![0.0; n];
             let mut four = vec![0.0; n];
             let least = grid.smooth(&freq, &freq, &a, &mut one, 1);

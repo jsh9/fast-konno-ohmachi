@@ -80,7 +80,7 @@ smoothed = ko.smooth(spectrum, freq, bandwidth=40)
 
 ### 3.2. Choose the output frequencies
 
-By default, the result has the same frequencies as the input. `freq_out` selects others:
+By default, the result has the same frequencies as the input. `freq_out` selects others, which also have to be positive and strictly increasing:
 
 ```python
 freq_out = np.geomspace(0.1, 25, 100)  # 100 values with logarithmic spacing
@@ -107,7 +107,7 @@ The window of Konno and Ohmachi (1998) extends over all frequencies. Some progra
 smoothed = ko.smooth(spectrum, freq, bandwidth=40, method="truncated")
 ```
 
-This is equivalent to hvsrpy, and to pykooh with `simplified=True`. It is slower than the default, `method="exact"`, on all but short spectra.
+This is equivalent to hvsrpy, and to pykooh with `simplified=True`. If a frequency lies exactly on the edge of the window, which can happen with logarithmic spacing, rounding decides whether it is included, and the results can differ by about 1e-6. It is slower than the default, `method="exact"`, on all but short spectra.
 
 ### 3.5. Use several CPU cores
 
@@ -117,7 +117,7 @@ This is equivalent to hvsrpy, and to pykooh with `simplified=True`. It is slower
 smoothed = ko.smooth(spectrum, freq, bandwidth=40, n_cores=None)  # None: all cores
 ```
 
-A second core is only used where it saves time, which is above about 700,000 points, or 80,000 points with `method="truncated"`. The result does not depend on the number of cores.
+A second core is only used where it saves time, which is above about 700,000 points, or 80,000 points with `method="truncated"`. The result does not depend on the number of cores. A value above the number of cores that are available raises a `ValueError`.
 
 ## 4. Examples
 
@@ -223,4 +223,4 @@ The truncated window is not band-limited. `src/sliding.rs` represents it as a su
 
 ## 7. Tests
 
-The tests smooth the spectra of the three earthquakes in [Section 4](#4-examples), starting from the accelerogram for the first two. The results are compared with the formula of Konno and Ohmachi (1998), summed with 30 significant digits, and with the output of obspy, pykooh, konnoohmachi, and hvsrpy. The tolerance is 1e-11 for the full window and 1e-9 for the truncated one, and the measured errors are below 3e-14 and 3e-12. `tools/generate_references.py` computes the reference values without using this library.
+The tests smooth the spectra of the three earthquakes in [Section 4](#4-examples), starting from the accelerogram for the first two. The results are compared with the formula of Konno and Ohmachi (1998), summed with 30 significant digits, and with the output of obspy, pykooh, konnoohmachi, and hvsrpy. The tolerance is 1e-11 for the full window and 1e-9 for the truncated one, and the measured errors are below 3e-14 and 4e-12. The errors are relative to the largest amplitude in the neighborhood of an output: next to an isolated peak that is a million times higher than its surroundings, they are about 1e-11 and 1e-8. `tools/generate_references.py` computes the reference values without using this library.

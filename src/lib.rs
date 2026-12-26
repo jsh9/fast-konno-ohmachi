@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods};
-use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyType};
 
@@ -70,6 +70,9 @@ fn unreadable(err: impl ToString) -> PyErr {
 /// still be misaligned (a byte buffer with an odd offset), so contiguity alone
 /// is not enough. The result is a view of `obj` when it already qualifies, so
 /// the kernel reads the caller's buffer without a copy.
+///
+/// NumPy would convert almost anything, and only warn when it drops an
+/// imaginary part, so other types than numbers raise ``TypeError`` here.
 fn f64_array<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
@@ -77,6 +80,18 @@ fn f64_array<'py>(
 ) -> PyResult<Bound<'py, PyAny>> {
     let numpy = py.import("numpy")?;
     let mut array = numpy.call_method1("asarray", (obj,))?;
+    let dtype = array.getattr("dtype")?;
+    match dtype.getattr("kind")?.extract::<char>()? {
+        'b' | 'i' | 'u' | 'f' | 'O' => {}
+        'c' => return Err(PyTypeError::new_err(
+            "expected real numbers, got complex ones; smooth the amplitudes, numpy.abs(spectrum)",
+        )),
+        _ => {
+            return Err(PyTypeError::new_err(format!(
+                "expected real numbers, got dtype {dtype}"
+            )))
+        }
+    }
     if flatten {
         array = array.call_method0("ravel")?;
     }
@@ -106,6 +121,11 @@ fn f64_array_2d<'py>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    if let Ok(array) = obj.cast::<PyArray2<f64>>() {
+        if array.is_c_contiguous() && array.data().is_aligned() {
+            return Ok(array.clone());
+        }
+    }
     let array = f64_array(py, obj, false)?;
     let ndim: usize = array.getattr("ndim")?.extract()?;
     if ndim != 2 {
@@ -140,7 +160,8 @@ fn matrix_out(
 /// bandwidth : float, optional
 ///     Konno-Ohmachi bandwidth ``b``. Lower values smooth more. Default is 40.
 /// freq_out : array-like, optional
-///     Frequencies at which to write the smooth. Defaults to ``freq_in``.
+///     Frequencies at which to write the smooth. Finite, positive, and strictly
+///     increasing. Defaults to ``freq_in``.
 /// method : {"exact", "truncated"}, optional
 ///     ``"exact"`` sums the published window over every input frequency.
 ///     ``"truncated"`` truncates the window at ``|b log10(f / fc)| = 3``, its

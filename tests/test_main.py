@@ -375,6 +375,42 @@ def test_sparse_samples_at_a_high_bandwidth(method):
     np.testing.assert_allclose(smoothed, reference, rtol=1e-7)
 
 
+@pytest.mark.parametrize("bandwidth", [100.0, 200.0])
+def test_outputs_between_the_lowest_samples_of_a_long_axis(bandwidth):
+    # Their windows hold little more than the tails of 50,000 far samples, and
+    # some samples next to them lie near zeros of the window.
+    freq = np.linspace(0.001, 50.0, 50_000)
+    signal = np.random.default_rng(9).uniform(1, 2, freq.size)
+    freq_out = np.geomspace(freq[0], 40 * freq[0], 150)
+    reference = _reference(signal, freq, freq_out, bandwidth, "exact")
+    smoothed = ko.smooth(signal, freq, bandwidth, freq_out=freq_out)
+    np.testing.assert_allclose(smoothed, reference, rtol=1e-9)
+    weights = ko.PrecomputedWeights(freq, bandwidth, freq_out=freq_out)
+    np.testing.assert_allclose(weights.apply(signal), smoothed, rtol=1e-9)
+
+
+def test_outputs_outside_the_band():
+    freq = np.linspace(1.0, 10.0, 5000)
+    signal = np.random.default_rng(10).uniform(1, 2, freq.size)
+    freq_out = np.linspace(300.0, 3000.0, 5000)
+    pick = np.arange(0, freq_out.size, 200)
+    reference = _reference(signal, freq, freq_out[pick], 200, "exact")
+    smoothed = ko.smooth(signal, freq, 200, freq_out=freq_out)
+    np.testing.assert_allclose(smoothed[pick], reference, rtol=1e-9)
+    weights = ko.PrecomputedWeights(freq, 200, freq_out=freq_out)
+    np.testing.assert_allclose(weights.apply(signal), smoothed, rtol=1e-9)
+
+
+@pytest.mark.parametrize("bandwidth", [4.6, 40.0, 200.0])
+def test_one_sample_is_every_output_even_at_zeros_of_the_window(bandwidth):
+    freq_out = np.geomspace(0.6, 1.7, 100_000)
+    for smoothed in (
+        ko.smooth([0.7], [1.0], bandwidth, freq_out=freq_out),
+        ko.PrecomputedWeights([1.0], bandwidth, freq_out=freq_out).apply([0.7]),
+    ):
+        np.testing.assert_allclose(smoothed, 0.7, rtol=1e-10)
+
+
 def test_outputs_far_from_every_sample():
     freq = np.linspace(1.0, 10.0, 3000)
     signal = np.cos(freq) + 2.0
@@ -452,9 +488,10 @@ def test_apply_many_matches_row_by_row(n_cores, method):
 
 
 @pytest.mark.parametrize("n_cores", [TWO_CORES, None])
-@pytest.mark.parametrize("bandwidth", [0.5, 7.0, 40.0])
-def test_log_grid_is_identical_for_any_worker_count(bandwidth, n_cores):
-    freq = np.logspace(-1, 1, 2001)
+@pytest.mark.parametrize("n, bandwidth", [(2001, 0.5), (2001, 7.0), (2001, 40.0), (400_001, 40.0)])
+def test_log_grid_is_identical_for_any_worker_count(n, bandwidth, n_cores):
+    # Only the longest grid is enough work for several threads.
+    freq = np.logspace(-1, 1, n)
     signal = np.sin(3 * np.log(freq)) + 1.5
     serial = ko.smooth(signal, freq, bandwidth, n_cores=1)
     np.testing.assert_array_equal(ko.smooth(signal, freq, bandwidth, n_cores=n_cores), serial)
@@ -726,6 +763,29 @@ def test_bad_method_cores_and_shapes_raise():
         weights.apply_many(np.ones((2, freq.size - 1)))
     with pytest.raises(TypeError):
         weights(signal)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        np.array([1.0 + 1.0j, 2.0, 3.0]),
+        np.array(["1", "2", "3"]),
+        np.array([1, 2, 3], dtype="datetime64[s]"),
+    ],
+)
+def test_other_types_than_real_numbers_raise_type_error(values):
+    freq = [1.0, 2.0, 3.0]
+    weights = ko.PrecomputedWeights(freq)
+    calls = (
+        lambda: ko.smooth(values, freq),
+        lambda: ko.smooth(freq, values),
+        lambda: ko.PrecomputedWeights(values),
+        lambda: weights.apply(values),
+        lambda: weights.apply_many(values[None, :]),
+    )
+    for call in calls:
+        with pytest.raises(TypeError, match="expected real numbers"):
+            call()
 
 
 def test_version_matches_the_package():

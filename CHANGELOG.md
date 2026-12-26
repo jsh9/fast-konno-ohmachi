@@ -13,6 +13,7 @@ This version is a complete rewrite in Rust with a new algorithm, band-limited gr
 | `slow_konno_ohmachi(signal, freq, smooth_coeff=40)` | `smooth(signal, freq, bandwidth=40)` |
 
 - Frequencies have to be positive and strictly increasing. Remove the value at 0 Hz before smoothing, otherwise `smooth` raises a `ValueError`.
+- The spectrum has to be real. Pass its amplitudes, `np.abs(spectrum)`, not the complex values, which raise a `TypeError`.
 - The results differ from those of `fast_konno_ohmachi` and `faster_konno_ohmachi`, which contained an error. See "Fixed" below.
 
 ### Added

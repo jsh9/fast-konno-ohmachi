@@ -210,41 +210,67 @@ impl Sliding {
     ) {
         let offset = groups[0].first;
         let mut scratch = SCRATCH.take();
+        // What an earlier call left there belongs to other axes.
+        scratch.iter_mut().for_each(Phases::forget);
         let [samples, outputs] = &mut scratch;
-        samples.fill(self, axes[0], self.low[offset], groups[0].split);
         for (i, &group) in groups.iter().enumerate() {
-            let sums = &mut sums[group.first - offset..group.end - offset];
-            outputs.fill(self, axes[1], group.first, group.end);
-            sweep(
-                self.isa,
-                self,
-                group,
-                false,
-                [samples, outputs],
-                signals,
-                sums,
-            );
-            // The samples above the split are also those below the next one.
-            let to = match groups.get(i + 1) {
-                Some(next) => next.split,
-                None => self.high[group.end - 1],
-            };
-            samples.fill(self, axes[0], group.split, to);
-            sweep(
-                self.isa,
-                self,
-                group,
-                true,
-                [samples, outputs],
-                signals,
-                sums,
-            );
+            for up in [false, true] {
+                let mut state = [[0.0; 2 * COSINES]; R];
+                let mut at = Leg::start(group, up);
+                while let Some(leg) = self.leg(group, up, at) {
+                    // The samples above the split are also those below the next
+                    // one: get their phases once, unless they are too many.
+                    let next = groups.get(i + 1).map_or(0, |next| next.split);
+                    let keep = next.max(leg.samples.1);
+                    let whole = up && keep - leg.samples.0 <= BLOCK;
+                    let until = if whole { keep } else { leg.samples.1 };
+                    samples.fill(self, axes[0], (leg.samples.0, until));
+                    outputs.fill(self, axes[1], leg.outputs);
+                    let sums = &mut sums[leg.outputs.0 - offset..leg.outputs.1 - offset];
+                    let phases = [&*samples, &*outputs];
+                    sweep(self.isa, self, leg, up, phases, signals, &mut state, sums);
+                    at = leg;
+                }
+            }
         }
-        if scratch
-            .iter()
-            .all(|phases| phases.values.len() <= LARGEST_KEPT)
-        {
-            SCRATCH.set(scratch);
+        SCRATCH.set(scratch);
+    }
+
+    /// The next leg of a sweep through `group`, after `last`. It ends with the
+    /// last output that is less than a [`BLOCK`] of samples and outputs away, or
+    /// with a block of samples if the next output is further.
+    fn leg(&self, group: Group, up: bool, last: Leg) -> Option<Leg> {
+        if up {
+            let (from, first) = (last.samples.1, last.outputs.1);
+            if first == group.end {
+                return None;
+            }
+            let rest = &self.high[first..group.end.min(first + BLOCK)];
+            let reached = rest.partition_point(|&high| high <= from + BLOCK);
+            let to = match reached {
+                0 => from + BLOCK,
+                n => rest[n - 1],
+            };
+            Some(Leg {
+                samples: (from, to),
+                outputs: (first, first + reached),
+            })
+        } else {
+            let (to, end) = (last.samples.0, last.outputs.0);
+            if end == group.first {
+                return None;
+            }
+            let start = group.first.max(end.saturating_sub(BLOCK));
+            let rest = &self.low[start..end];
+            let skipped = rest.partition_point(|&low| low + BLOCK < to);
+            let from = match rest.get(skipped) {
+                None => to - BLOCK,
+                Some(&low) => low,
+            };
+            Some(Leg {
+                samples: (from, to),
+                outputs: (start + skipped, end),
+            })
         }
     }
 
@@ -327,8 +353,28 @@ thread_local! {
     static SCRATCH: Cell<[Phases; 2]> = Cell::default();
 }
 
-/// Phases a buffer may hold and still be kept: 2 MiB.
-const LARGEST_KEPT: usize = 1 << 14;
+/// Samples or outputs whose phases are in memory at once: 1 MiB, which stays in
+/// the cache of one core.
+const BLOCK: usize = 1 << 13;
+
+/// A part of a sweep: these outputs, and the samples between the last output of
+/// the part before and the last one of this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Leg {
+    samples: (usize, usize),
+    outputs: (usize, usize),
+}
+
+impl Leg {
+    /// The empty leg before the first one of a sweep.
+    fn start(group: Group, up: bool) -> Leg {
+        let output = if up { group.first } else { group.end };
+        Leg {
+            samples: (group.split, group.split),
+            outputs: (output, output),
+        }
+    }
+}
 
 /// Phases of the values `start..end` of one axis, at the front of `values`.
 #[derive(Default)]
@@ -339,7 +385,11 @@ struct Phases {
 }
 
 impl Phases {
-    fn fill(&mut self, plan: &Sliding, axis: Axis<'_>, from: usize, to: usize) {
+    /// Makes the phases of `from..to` available, if they are not already.
+    fn fill(&mut self, plan: &Sliding, axis: Axis<'_>, (from, to): (usize, usize)) {
+        if self.covers(from, to) {
+            return;
+        }
         (self.start, self.end) = (from, to);
         if self.values.len() < to - from {
             // The old values need not move to a larger buffer.
@@ -358,6 +408,10 @@ impl Phases {
         );
     }
 
+    fn forget(&mut self) {
+        (self.start, self.end) = (0, 0);
+    }
+
     /// Where value `j` would be if the phases started at value 0.
     fn origin(&self) -> *const Phase {
         self.values.as_ptr().wrapping_sub(self.start)
@@ -369,21 +423,28 @@ impl Phases {
 }
 
 type Sweep<const Q: usize, const R: usize> =
-    fn(Isa, &Sliding, Group, bool, [&Phases; 2], [&[f64]; Q], &mut [[f64; R]]);
+    fn(Isa, &Sliding, Leg, bool, [&Phases; 2], [&[f64]; Q], &mut Running<R>, &mut [[f64; R]]);
+
+/// Running sums of `signal * phase`, one row per signal.
+type Running<const R: usize> = [[f64; 2 * COSINES]; R];
 
 multiversion! {
     fn fill_phases = fill_body(plan: &Sliding, axis: Axis<'_>, range: (usize, usize), phases: &mut [Phase]);
     fn sweep_ones = sweep_body::<0, 1>(
-        plan: &Sliding, group: Group, up: bool, phases: [&Phases; 2], signals: [&[f64]; 0], sums: &mut [[f64; 1]]
+        plan: &Sliding, leg: Leg, up: bool, phases: [&Phases; 2], signals: [&[f64]; 0],
+        running: &mut Running<1>, sums: &mut [[f64; 1]]
     );
     fn sweep_1 = sweep_body::<1, 1>(
-        plan: &Sliding, group: Group, up: bool, phases: [&Phases; 2], signals: [&[f64]; 1], sums: &mut [[f64; 1]]
+        plan: &Sliding, leg: Leg, up: bool, phases: [&Phases; 2], signals: [&[f64]; 1],
+        running: &mut Running<1>, sums: &mut [[f64; 1]]
     );
     fn sweep_weighted = sweep_body::<1, 2>(
-        plan: &Sliding, group: Group, up: bool, phases: [&Phases; 2], signals: [&[f64]; 1], sums: &mut [[f64; 2]]
+        plan: &Sliding, leg: Leg, up: bool, phases: [&Phases; 2], signals: [&[f64]; 1],
+        running: &mut Running<2>, sums: &mut [[f64; 2]]
     );
     fn sweep_4 = sweep_body::<4, 4>(
-        plan: &Sliding, group: Group, up: bool, phases: [&Phases; 2], signals: [&[f64]; 4], sums: &mut [[f64; 4]]
+        plan: &Sliding, leg: Leg, up: bool, phases: [&Phases; 2], signals: [&[f64]; 4],
+        running: &mut Running<4>, sums: &mut [[f64; 4]]
     );
 }
 
@@ -434,7 +495,7 @@ unsafe fn fill_body<S: Simd>(
     }
 }
 
-/// Running sums of `signal * phase`, one per signal.
+/// [`Running`] in vectors.
 type State<S, const R: usize> = [[<S as Simd>::V; 8]; R];
 
 #[inline(always)]
@@ -466,34 +527,38 @@ unsafe fn project<S: Simd>(state: &[S::V; 8], phase: *const f64) -> S::V {
     sum
 }
 
-/// One sweep of a group. Down from the split sets `sums`, up from it adds.
+/// One leg of a sweep. Down from the split sets `sums`, up from it adds.
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 unsafe fn sweep_body<S: Simd, const Q: usize, const R: usize>(
     plan: &Sliding,
-    group: Group,
+    leg: Leg,
     up: bool,
     phases: [&Phases; 2],
     signals: [&[f64]; Q],
+    running: &mut Running<R>,
     sums: &mut [[f64; R]],
 ) {
-    let low = &plan.low[group.first..group.end];
-    let high = &plan.high[group.first..group.end];
+    let (first, end) = leg.outputs;
+    let (from, to) = leg.samples;
+    let low = &plan.low[first..end];
+    let high = &plan.high[first..end];
     let [samples, outputs] = phases;
-    assert!(sums.len() == low.len() && outputs.covers(group.first, group.end));
-    let samples_used = if up {
-        (group.split, high[high.len() - 1])
-    } else {
-        (low[0], group.split)
-    };
-    assert!(samples.covers(samples_used.0, samples_used.1));
-    assert!(signals.iter().all(|s| samples_used.1 <= s.len()));
+    assert!(sums.len() == low.len() && outputs.covers(first, end));
+    assert!(from <= to && samples.covers(from, to));
+    assert!(signals.iter().all(|s| to <= s.len()));
     let phase = samples.origin();
-    let output = outputs.origin().wrapping_add(group.first);
+    let output = outputs.origin().wrapping_add(first);
     let mut state: State<S, R> = [[S::zero(); 8]; R];
-    let mut j = group.split;
+    for (state, running) in state.iter_mut().zip(running.iter()) {
+        for (k, value) in state.iter_mut().enumerate().take(2 * COSINES / S::N) {
+            *value = S::load(running.as_ptr().add(k * S::N));
+        }
+    }
     if up {
+        let mut j = from;
         for (c, (&stop, sums)) in high.iter().zip(sums).enumerate() {
-            while j < stop {
+            while j < stop.min(to) {
                 add_sample::<S, Q, R>(&mut state, phase.wrapping_add(j).cast(), &signals, j);
                 j += 1;
             }
@@ -501,15 +566,29 @@ unsafe fn sweep_body<S: Simd, const Q: usize, const R: usize>(
                 sums[r] += S::sum(project::<S>(&state[r], output.wrapping_add(c).cast()));
             }
         }
+        while j < to {
+            add_sample::<S, Q, R>(&mut state, phase.wrapping_add(j).cast(), &signals, j);
+            j += 1;
+        }
     } else {
+        let mut j = to;
         for (c, (&stop, sums)) in low.iter().zip(sums).enumerate().rev() {
-            while j > stop {
+            while j > stop.max(from) {
                 j -= 1;
                 add_sample::<S, Q, R>(&mut state, phase.wrapping_add(j).cast(), &signals, j);
             }
             for r in 0..R {
                 sums[r] = S::sum(project::<S>(&state[r], output.wrapping_add(c).cast()));
             }
+        }
+        while j > from {
+            j -= 1;
+            add_sample::<S, Q, R>(&mut state, phase.wrapping_add(j).cast(), &signals, j);
+        }
+    }
+    for (state, running) in state.iter().zip(running) {
+        for (k, value) in state.iter().enumerate().take(2 * COSINES / S::N) {
+            S::store(running.as_mut_ptr().add(k * S::N), *value);
         }
     }
 }
