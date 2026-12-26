@@ -1,24 +1,62 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 172" width="680" role="img" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
-<title>fast-konno-ohmachi: 0.0836 ms, konnoohmachi: 4,480 ms, pykooh: 6,630 ms, obspy: 19,700 ms</title>
-<path d="M168 8V144H578" fill="none" stroke="#6b6b6b"/>
-<path d="M168.0 144v5" stroke="#6b6b6b"/>
-<text x="168.0" y="163.0" text-anchor="middle" font-size="12" font-weight="400" fill="#9c9c9c">0 ms</text>
-<path d="M272.3 144v5" stroke="#6b6b6b"/>
-<text x="272.3" y="163.0" text-anchor="middle" font-size="12" font-weight="400" fill="#9c9c9c">5,000 ms</text>
-<path d="M376.6 144v5" stroke="#6b6b6b"/>
-<text x="376.6" y="163.0" text-anchor="middle" font-size="12" font-weight="400" fill="#9c9c9c">10,000 ms</text>
-<path d="M481.0 144v5" stroke="#6b6b6b"/>
-<text x="481.0" y="163.0" text-anchor="middle" font-size="12" font-weight="400" fill="#9c9c9c">15,000 ms</text>
-<text x="156.0" y="30.0" text-anchor="end" font-size="14" font-weight="600" fill="#efefef">fast-konno-ohmachi</text>
-<path d="M168 16.0h1.00a1.0 1.0 0 0 1 1.0 1.0v16.0a1.0 1.0 0 0 1 -1.0 1.0h-1.00z" fill="#338ced"/>
-<text x="178.0" y="30.0" text-anchor="start" font-size="14" font-weight="600" fill="#efefef">0.0836 ms</text>
-<text x="156.0" y="64.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">konnoohmachi</text>
-<path d="M168 50.0h89.47a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-89.47z" fill="#6b6b6b"/>
-<text x="269.5" y="64.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">4,480 ms</text>
-<text x="156.0" y="98.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">pykooh</text>
-<path d="M168 84.0h134.33a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-134.33z" fill="#6b6b6b"/>
-<text x="314.3" y="98.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">6,630 ms</text>
-<text x="156.0" y="132.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">obspy</text>
-<path d="M168 118.0h406.00a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-406.00z" fill="#6b6b6b"/>
-<text x="586.0" y="132.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">19,700 ms</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 526" width="680" role="img" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
+<title>Linux, fast-konno-ohmachi: 0.0000836 s; Linux, konnoohmachi: 4.48 s; Linux, pykooh: 6.63 s; Linux, obspy: 19.7 s; Windows, fast-konno-ohmachi: 0.000106 s; Windows, konnoohmachi: 3.21 s; Windows, pykooh: 5.25 s; Windows, obspy: 8.52 s; macOS, fast-konno-ohmachi: 0.000100 s; macOS, konnoohmachi: 3.16 s; macOS, pykooh: 2.42 s; macOS, obspy: 3.72 s</title>
+<text x="168.0" y="19.0" text-anchor="start" font-size="14" font-weight="600" fill="#efefef">Linux<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">Intel Xeon, 2.8 GHz</tspan></text>
+<path d="M168 30V118" stroke="#6b6b6b"/>
+<text x="156.0" y="46.0" text-anchor="end" font-size="14" font-weight="600" fill="#efefef">fast-konno-ohmachi</text>
+<path d="M168 33.5h1.00a1.0 1.0 0 0 1 1.0 1.0v13.0a1.0 1.0 0 0 1 -1.0 1.0h-1.00z" fill="#338ced"/>
+<text x="178.0" y="46.0" text-anchor="start" font-size="14" font-weight="600" fill="#efefef">0.0000836 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c"></tspan></text>
+<text x="156.0" y="68.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">konnoohmachi</text>
+<path d="M168 55.5h71.05a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-71.05z" fill="#6b6b6b"/>
+<text x="251.0" y="68.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">4.48 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">54,000× slower</tspan></text>
+<text x="156.0" y="90.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">pykooh</text>
+<path d="M168 77.5h107.06a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-107.06z" fill="#6b6b6b"/>
+<text x="287.1" y="90.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">6.63 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">79,000× slower</tspan></text>
+<text x="156.0" y="112.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">obspy</text>
+<path d="M168 99.5h326.00a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-326.00z" fill="#6b6b6b"/>
+<text x="506.0" y="112.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">19.7 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">240,000× slower</tspan></text>
+<text x="168.0" y="167.0" text-anchor="start" font-size="14" font-weight="600" fill="#efefef">Windows<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">Intel Core i5, 6 cores, 2.9 GHz</tspan></text>
+<path d="M168 178V266" stroke="#6b6b6b"/>
+<text x="156.0" y="194.0" text-anchor="end" font-size="14" font-weight="600" fill="#efefef">fast-konno-ohmachi</text>
+<path d="M168 181.5h1.00a1.0 1.0 0 0 1 1.0 1.0v13.0a1.0 1.0 0 0 1 -1.0 1.0h-1.00z" fill="#338ced"/>
+<text x="178.0" y="194.0" text-anchor="start" font-size="14" font-weight="600" fill="#efefef">0.000106 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c"></tspan></text>
+<text x="156.0" y="216.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">konnoohmachi</text>
+<path d="M168 203.5h49.77a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-49.77z" fill="#6b6b6b"/>
+<text x="229.8" y="216.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">3.21 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">30,000× slower</tspan></text>
+<text x="156.0" y="238.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">pykooh</text>
+<path d="M168 225.5h83.94a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-83.94z" fill="#6b6b6b"/>
+<text x="263.9" y="238.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">5.25 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">50,000× slower</tspan></text>
+<text x="156.0" y="260.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">obspy</text>
+<path d="M168 247.5h138.72a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-138.72z" fill="#6b6b6b"/>
+<text x="318.7" y="260.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">8.52 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">81,000× slower</tspan></text>
+<text x="168.0" y="315.0" text-anchor="start" font-size="14" font-weight="600" fill="#efefef">macOS<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">Apple M2, 8 cores</tspan></text>
+<path d="M168 326V414" stroke="#6b6b6b"/>
+<text x="156.0" y="342.0" text-anchor="end" font-size="14" font-weight="600" fill="#efefef">fast-konno-ohmachi</text>
+<path d="M168 329.5h1.00a1.0 1.0 0 0 1 1.0 1.0v13.0a1.0 1.0 0 0 1 -1.0 1.0h-1.00z" fill="#338ced"/>
+<text x="178.0" y="342.0" text-anchor="start" font-size="14" font-weight="600" fill="#efefef">0.000100 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c"></tspan></text>
+<text x="156.0" y="364.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">konnoohmachi</text>
+<path d="M168 351.5h48.93a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-48.93z" fill="#6b6b6b"/>
+<text x="228.9" y="364.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">3.16 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">32,000× slower</tspan></text>
+<text x="156.0" y="386.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">pykooh</text>
+<path d="M168 373.5h36.54a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-36.54z" fill="#6b6b6b"/>
+<text x="216.5" y="386.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">2.42 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">24,000× slower</tspan></text>
+<text x="156.0" y="408.0" text-anchor="end" font-size="14" font-weight="400" fill="#efefef">obspy</text>
+<path d="M168 395.5h58.31a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-58.31z" fill="#6b6b6b"/>
+<text x="238.3" y="408.0" text-anchor="start" font-size="14" font-weight="400" fill="#efefef">3.72 s<tspan dx="8" font-size="12" font-weight="400" fill="#9c9c9c">37,000× slower</tspan></text>
+<path d="M168 414h330" stroke="#6b6b6b"/>
+<path d="M168.0 414v5" stroke="#6b6b6b"/>
+<text x="168.0" y="433.0" text-anchor="middle" font-size="12" font-weight="400" fill="#9c9c9c">0 s</text>
+<path d="M251.8 414v5" stroke="#6b6b6b"/>
+<text x="251.8" y="433.0" text-anchor="middle" font-size="12" font-weight="400" fill="#9c9c9c">5 s</text>
+<path d="M335.5 414v5" stroke="#6b6b6b"/>
+<text x="335.5" y="433.0" text-anchor="middle" font-size="12" font-weight="400" fill="#9c9c9c">10 s</text>
+<path d="M419.3 414v5" stroke="#6b6b6b"/>
+<text x="419.3" y="433.0" text-anchor="middle" font-size="12" font-weight="400" fill="#9c9c9c">15 s</text>
+<text x="156.0" y="464.0" text-anchor="end" font-size="12" font-weight="400" fill="#efefef">fast-konno-ohmachi</text>
+<text x="168.0" y="464.0" text-anchor="start" font-size="12" font-weight="400" fill="#9c9c9c">(This library)</text>
+<text x="156.0" y="482.0" text-anchor="end" font-size="12" font-weight="400" fill="#efefef">konnoohmachi</text>
+<text x="168.0" y="482.0" text-anchor="start" font-size="12" font-weight="400" fill="#9c9c9c">https://github.com/HerrMuellerluedenscheid/konnoohmachi</text>
+<text x="156.0" y="500.0" text-anchor="end" font-size="12" font-weight="400" fill="#efefef">pykooh</text>
+<text x="168.0" y="500.0" text-anchor="start" font-size="12" font-weight="400" fill="#9c9c9c">https://github.com/arkottke/pykooh</text>
+<text x="156.0" y="518.0" text-anchor="end" font-size="12" font-weight="400" fill="#efefef">obspy</text>
+<text x="168.0" y="518.0" text-anchor="start" font-size="12" font-weight="400" fill="#9c9c9c">https://github.com/obspy/obspy</text>
 </svg>

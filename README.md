@@ -5,7 +5,7 @@ A Python library for the spectral smoothing of [Konno and Ohmachi (1998)](https:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="demo/benchmark-dark.svg">
-    <img alt="Bar chart of the time to smooth a 15,000-point spectrum: fast-konno-ohmachi 0.0836 ms, konnoohmachi 4,480 ms, pykooh 6,630 ms, obspy 19,700 ms" src="demo/benchmark-light.svg">
+    <img alt="Bar chart of the time to smooth a 15,000-point spectrum. Linux: fast-konno-ohmachi 0.0000836 s, konnoohmachi 4.48 s, pykooh 6.63 s, obspy 19.7 s. Windows: fast-konno-ohmachi 0.000106 s, konnoohmachi 3.21 s, pykooh 5.25 s, obspy 8.52 s. macOS: fast-konno-ohmachi 0.000100 s, konnoohmachi 3.16 s, pykooh 2.42 s, obspy 3.72 s." src="demo/benchmark-light.svg">
   </picture>
 </p>
 
@@ -13,13 +13,13 @@ A Python library for the spectral smoothing of [Konno and Ohmachi (1998)](https:
   <i>Smoothing a 15,000-point spectrum on one CPU core.</i>
 </p>
 
-- On this spectrum, the library is more than 75,000 times faster than [pykooh](https://github.com/arkottke/pykooh), 50,000 times faster than [konnoohmachi](https://github.com/HerrMuellerluedenscheid/konnoohmachi), and 200,000 times faster than [obspy](https://github.com/obspy/obspy). [hvsrpy](https://github.com/jpvantassel/hvsrpy) only offers a truncated window, for which this library is 6,700 times faster.
-- The speedup depends on the length of the spectrum. It is 270 times over pykooh at 500 points, and it continues to grow beyond 15,000 points. See [Benchmarks](#5-benchmarks).
+- On this spectrum, the library is about 20,000 to 80,000 times faster than [pykooh](https://github.com/arkottke/pykooh), 30,000 to 50,000 times faster than [konnoohmachi](https://github.com/HerrMuellerluedenscheid/konnoohmachi), and 30,000 to 240,000 times faster than [obspy](https://github.com/obspy/obspy), depending on the computer. [hvsrpy](https://github.com/jpvantassel/hvsrpy) only offers a truncated window, for which this library is 6,700 times faster on the Linux computer.
+- The speedup also depends on the length of the spectrum. Over pykooh, it is less than 300 times at 500 points, and it continues to grow beyond 15,000 points. See [Benchmarks](#5-benchmarks).
 - The results are the same. pykooh, konnoohmachi, and obspy agree with this library to about 1e-14.
 
 ## 1. Why it is so fast
 
-There are two independent factors that contribute to the speed: an efficient implementation (Rust, kernel optimization, and SIMD), and an efficient algorithm (band-limited gridding). Together they form _Fast_ Konno-Ohmachi. The figure below starts from the time of pykooh and shows how much each part contributes. The axis is logarithmic, so the length of a bar represents a speedup factor. Each factor applies on top of the previous ones, so the total speedup is the product of all four: 1.2 × 4 × 8 × 2,100, which is 79,000 without the rounding.
+There are two independent factors that contribute to the speed: an efficient implementation (Rust, kernel optimization, and SIMD), and an efficient algorithm (band-limited gridding). Together they form _Fast_ Konno-Ohmachi. The figure below starts from the time of pykooh on the Linux computer and shows how much each part contributes. The axis is logarithmic, so the length of a bar represents a speedup factor. Each factor applies on top of the previous ones, so the total speedup is the product of all four: 1.2 × 4 × 8 × 2,100, which is 79,000 without the rounding.
 
 <p align="center">
   <picture>
@@ -148,29 +148,44 @@ Recorded at one of the KiK-net stations.
 
 ## 5. Benchmarks
 
-The benchmarks use the spectrum of [Section 4.3](#43-tohoku-oki-2011), which has 15,000 linearly spaced frequencies from 0.0033 to 50 Hz, and a bandwidth of 40. All times are in milliseconds.
+The benchmarks use the spectrum of [Section 4.3](#43-tohoku-oki-2011), which has 15,000 linearly spaced frequencies from 0.0033 to 50 Hz, and a bandwidth of 40. All times in this section are in milliseconds.
 
-All libraries run on one core of an x86-64 Linux virtual machine (Intel Xeon, 2.8 GHz, with AVX-512) with Python 3.13, pykooh 0.5.1, konnoohmachi 1.0.0, obspy 1.5.2, and hvsrpy 2.1.0. Each time is the best of at least three runs, or a single run if it takes more than ten seconds. The time that Numba takes to compile pykooh and hvsrpy is excluded. `demo/benchmark.py` reproduces the tables.
+| Computer | Processor | Python |
+|---|---|---|
+| Linux | Intel Xeon, 2.8 GHz, with AVX-512 (virtual machine) | 3.13 |
+| Windows | Intel Core i5, 6 cores, 2.9 GHz | 3.10 |
+| macOS | Apple M2, 8 cores | 3.10 |
+
+All libraries run on one core. Their versions are pykooh 0.5.1, konnoohmachi 1.0.0, obspy 1.5.2, and hvsrpy 2.1.0. Each time is the best of at least three runs, or a single run if it takes more than ten seconds. The time that Numba takes to compile pykooh and hvsrpy is excluded. `demo/benchmark.py` reproduces the tables.
 
 ### 5.1. One spectrum, full window
 
 The shorter spectra consist of every 30th, 10th, and 3rd point of the record.
 
-| Frequencies | fast-konno-ohmachi (ms) | konnoohmachi (ms) | pykooh (ms) | obspy (ms) | vs konnoohmachi | vs pykooh | vs obspy |
-|---|---|---|---|---|---|---|---|
-| 500 | 0.0285 | 5.17 | 7.71 | 30.2 | 180x | 270x | 1,100x |
-| 1,500 | 0.0370 | 45.1 | 67.4 | 229 | 1,200x | 1,800x | 6,200x |
-| 5,000 | 0.0560 | 496 | 739 | 2,340 | 8,800x | 13,000x | 42,000x |
-| 15,000 | 0.0836 | 4,480 | 6,630 | 19,700 | 54,000x | 79,000x | 240,000x |
+| Computer | Frequencies | fast-konno-ohmachi (ms) | konnoohmachi (ms) | pykooh (ms) | obspy (ms) | vs konnoohmachi | vs pykooh | vs obspy |
+|---|---|---|---|---|---|---|---|---|
+| Linux | 500 | 0.0285 | 5.17 | 7.71 | 30.2 | 180x | 270x | 1,100x |
+| Linux | 1,500 | 0.0370 | 45.1 | 67.4 | 229 | 1,200x | 1,800x | 6,200x |
+| Linux | 5,000 | 0.0560 | 496 | 739 | 2,340 | 8,800x | 13,000x | 42,000x |
+| Linux | 15,000 | 0.0836 | 4,480 | 6,630 | 19,700 | 54,000x | 79,000x | 240,000x |
+| Windows | 500 | 0.0326 | 3.63 | 5.66 | 22.1 | 110x | 170x | 680x |
+| Windows | 1,500 | 0.0426 | 31.5 | 51.0 | 123 | 740x | 1,200x | 2,900x |
+| Windows | 5,000 | 0.0619 | 346 | 573 | 1,070 | 5,600x | 9,200x | 17,000x |
+| Windows | 15,000 | 0.106 | 3,210 | 5,250 | 8,520 | 30,000x | 50,000x | 81,000x |
+| macOS | 500 | 0.0327 | 3.68 | 2.90 | 8.53 | 110x | 89x | 260x |
+| macOS | 1,500 | 0.0421 | 32.0 | 24.9 | 50.0 | 760x | 590x | 1,200x |
+| macOS | 5,000 | 0.0604 | 351 | 272 | 445 | 5,800x | 4,500x | 7,400x |
+| macOS | 15,000 | 0.100 | 3,160 | 2,420 | 3,720 | 32,000x | 24,000x | 37,000x |
 
-- The other libraries process every pair of input and output frequencies, so ten times as many points take about a hundred times as long. For fast-konno-ohmachi they take 2.3 times as long.
-- With fewer outputs the speedup is smaller. For 419 output frequencies, which is 100 per decade, fast-konno-ohmachi takes 0.0693 ms and pykooh takes 187 ms, a factor of 2,700.
-- On a CPU without AVX-512, fast-konno-ohmachi takes 0.106 ms with AVX2, and 0.233 ms with neither, for 15,000 points.
+- The other libraries process every pair of input and output frequencies, so ten times as many points take about a hundred times as long. For fast-konno-ohmachi they take 2.3 to 2.5 times as long.
+- For 15,000 points, the time of fast-konno-ohmachi differs by less than 30% between the three computers, while pykooh is 2.7 times and obspy 5.3 times faster on macOS than on Linux. The speedup is therefore smaller on macOS.
+- With fewer outputs the speedup is smaller. For 419 output frequencies, which is 100 per decade, fast-konno-ohmachi takes 0.0693 ms and pykooh takes 187 ms on the Linux computer, a factor of 2,700.
+- With AVX2 instead of AVX-512, fast-konno-ohmachi takes 0.106 ms for 15,000 points on the Linux computer, and with neither it takes 0.233 ms.
 - The first call in a process takes about 0.5 ms more, mostly to plan a Fourier transform that later calls reuse.
 
 ### 5.2. One spectrum, truncated window
 
-This is the window of [Section 3.4](#34-truncate-the-window). "15,000 outputs" is one per input frequency, and "419 outputs" is 100 per decade.
+This is the window of [Section 3.4](#34-truncate-the-window). "15,000 outputs" is one per input frequency, and "419 outputs" is 100 per decade. The times are from the Linux computer.
 
 | Outputs | fast-konno-ohmachi (ms) | pykooh (ms) | hvsrpy (ms) | vs pykooh | vs hvsrpy |
 |---|---|---|---|---|---|
@@ -181,7 +196,7 @@ Below 0.01 Hz, 18 of the 419 outputs have no point of the spectrum inside the tr
 
 ### 5.3. Many spectra, full window
 
-This compares `PrecomputedWeights` with `CachedSmoother` of pykooh, which stores a matrix with one weight for every pair of frequencies (1.8 GB for 15,000 outputs).
+This compares `PrecomputedWeights` with `CachedSmoother` of pykooh, which stores a matrix with one weight for every pair of frequencies (1.8 GB for 15,000 outputs). The times are from the Linux computer.
 
 | Task | Outputs | fast-konno-ohmachi (ms) | pykooh (ms) | Speedup |
 |---|---|---|---|---|

@@ -4,8 +4,8 @@ Time fast_konno_ohmachi against pykooh, konnoohmachi, obspy and hvsrpy.
     pip install fast-konno-ohmachi pykooh obspy hvsrpy ipython scipy
     pip install git+https://github.com/HerrMuellerluedenscheid/konnoohmachi
     python demo/benchmark.py          # the exact window, in about 90 seconds
-    python demo/benchmark.py --chart  # the same, and redraws the SVG figures
     python demo/benchmark.py --tasks  # the other tables, in about a minute
+    python demo/benchmark.py --chart  # redraws the SVG figures from RESULTS and FACTORS
 
 Every library smooths the Tohoku record in this folder, or every k-th sample
 of it, on one core. Each time is the best of several runs, except where one run
@@ -62,11 +62,15 @@ def check(ours, theirs):
         raise AssertionError(f"results differ by {gap:.1e} of the peak")
 
 
-def milliseconds(seconds):
-    """Milliseconds with three significant digits, without the unit."""
-    value = seconds * 1e3
+def three_digits(value):
+    """`value` with three significant digits."""
     exponent = int(np.floor(np.log10(value)))
     return f"{round(value, 2 - exponent):,.{max(0, 2 - exponent)}f}"
+
+
+def milliseconds(seconds):
+    """Milliseconds with three significant digits, without the unit."""
+    return three_digits(seconds * 1e3)
 
 
 def ratio(slow, fast):
@@ -129,13 +133,12 @@ def cut_window(freq, spec, outputs):
 
 
 def by_length(freq, spec):
-    """Prints a table over record lengths, and returns the last row's times."""
+    """Prints a table over record lengths."""
     rows = []
     for step in (30, 10, 3, 1):
         times = exact_window(freq[::step].copy(), spec[::step].copy())
         rows.append((f"{freq[::step].size:,}", times))
     comparison_table("Frequencies", rows)
-    return times
 
 
 def cached(freq, spec, outputs):
@@ -176,8 +179,38 @@ def by_task(freq, spec):
     table(("Task", "Outputs", "fast-konno-ohmachi (ms)", "pykooh (ms)", "Speedup"), rows)
 
 
-# What each factor leaves of pykooh's time, in seconds. The first three are
-# measured by `cargo test --release -- --ignored --nocapture time_each_factor`,
+LIBRARIES = (
+    ("fast-konno-ohmachi", "(This library)"),
+    ("konnoohmachi", "https://github.com/HerrMuellerluedenscheid/konnoohmachi"),
+    ("pykooh", "https://github.com/arkottke/pykooh"),
+    ("obspy", "https://github.com/obspy/obspy"),
+)
+
+# The last row that this script printed on each computer: seconds for all 15,000
+# frequencies, and the factors, which come from times with more digits.
+RESULTS = (
+    (
+        "Linux",
+        "Intel Xeon, 2.8 GHz",
+        (83.6e-6, 4.48, 6.63, 19.7),
+        (1, 54_000, 79_000, 240_000),
+    ),
+    (
+        "Windows",
+        "Intel Core i5, 6 cores, 2.9 GHz",
+        (106e-6, 3.21, 5.25, 8.52),
+        (1, 30_000, 50_000, 81_000),
+    ),
+    (
+        "macOS",
+        "Apple M2, 8 cores",
+        (100e-6, 3.16, 2.42, 3.72),
+        (1, 32_000, 24_000, 37_000),
+    ),
+)
+
+# What each factor leaves of pykooh's time on the Linux computer, in seconds. The
+# first three are measured by `cargo test --release -- --ignored --nocapture time_each_factor`,
 # the second one without SIMD instructions: see that test in src/kernel.rs.
 FACTORS = (
     ("Rust", "compiled to machine code", 5.58),
@@ -211,48 +244,65 @@ def text(x, y, words, fill, anchor="start", size=14, weight=400):
     )
 
 
-def draw_times(times, dark):
-    """A bar chart in the style of the uv and Ruff READMEs, as SVG text."""
+def two_tone(x, y, words, note, primary, secondary, weight):
+    """`words`, and a smaller `note` after them."""
+    note = f'<tspan dx="8" font-size="12" font-weight="400" fill="{secondary}">{note}</tspan>'
+    return text(x, y, words + note, primary, weight=weight)
+
+
+def draw_times(dark):
+    """A bar chart in the style of the uv and Ruff READMEs, as SVG text. There is
+    one group of bars for each computer, and all share the axis."""
     primary, secondary, gray, accent = colors(dark)
-    left, top, plot, slot, height = 168, 8, 410, 34, 18
-    bottom = top + slot * len(times)
-    longest = max(times.values())
-    step = 5 if longest > 10 else 2 if longest > 4 else 1
-    scale = plot / longest
+    left, plot, slot, height, heading, gap = 168, 330, 22, 15, 26, 34
+    scale = plot / max(max(times) for _, _, times, _ in RESULTS)
+    parts, summary = [], []
+    bottom = 4 - gap
+    for system, processor, times, factors in RESULTS:
+        top = bottom + gap + heading
+        bottom = top + slot * len(times)
+        parts.append(two_tone(left, top - 11, system, processor, primary, secondary, 600))
+        parts.append(f'<path d="M{left} {top}V{bottom}" stroke="{gray}"/>')
+        for i, (seconds, factor) in enumerate(zip(times, factors, strict=True)):
+            ours = i == 0
+            y = top + slot * i + (slot - height) / 2
+            # The true length of our bar is far below a pixel; two make it visible.
+            length = max(seconds * scale, 2.0)
+            r = min(4.0, length / 2)
+            weight = 600 if ours else 400
+            middle = y + height / 2 + 5
+            value = f"{three_digits(seconds)} s"
+            note = "" if ours else f"{factor:,}× slower"
+            parts += [
+                text(left - 12, middle, LIBRARIES[i][0], primary, "end", weight=weight),
+                (
+                    f'<path d="M{left} {y}h{length - r:.2f}a{r} {r} 0 0 1 {r} {r}v{height - 2 * r}'
+                    f'a{r} {r} 0 0 1 -{r} {r}h-{length - r:.2f}z" fill="{accent if ours else gray}"/>'
+                ),
+                two_tone(left + length + 8, middle, value, note, primary, secondary, weight),
+            ]
+            summary.append(f"{system}, {LIBRARIES[i][0]}: {value}")
     # Short ticks and a baseline: full gridlines would run through the labels.
-    parts = [f'<path d="M{left} {top}V{bottom}H{left + plot}" fill="none" stroke="{gray}"/>']
-    for tick in range(0, int(longest) + 1, step):
+    parts.append(f'<path d="M{left} {bottom}h{plot}" stroke="{gray}"/>')
+    for tick in range(0, int(plot / scale) + 1, 5):
         x = left + tick * scale
         parts.append(f'<path d="M{x:.1f} {bottom}v5" stroke="{gray}"/>')
-        parts.append(text(x, bottom + 19, f"{tick * 1000:,} ms", secondary, "middle", 12))
-    for i, (name, seconds) in enumerate(times.items()):
-        ours = i == 0
-        y = top + slot * i + (slot - height) / 2
-        # The true length of our bar is far below a pixel; two make it visible.
-        length = max(seconds * scale, 2.0)
-        r = min(4.0, length / 2)
-        weight = 600 if ours else 400
-        middle = y + height / 2 + 5
-        parts += [
-            text(left - 12, middle, name, primary, "end", weight=weight),
-            (
-                f'<path d="M{left} {y}h{length - r:.2f}a{r} {r} 0 0 1 {r} {r}v{height - 2 * r}'
-                f'a{r} {r} 0 0 1 -{r} {r}h-{length - r:.2f}z" fill="{accent if ours else gray}"/>'
-            ),
-            text(
-                left + length + 8, middle, f"{milliseconds(seconds)} ms", primary, weight=weight
-            ),
-        ]
-    summary = ", ".join(f"{name}: {milliseconds(value)} ms" for name, value in times.items())
-    return svg(bottom + 28, summary, parts)
+        parts.append(text(x, bottom + 19, f"{tick} s", secondary, "middle", 12))
+    bottom += 32
+    for name, address in LIBRARIES:
+        bottom += 18
+        parts.append(text(left - 12, bottom, name, primary, "end", 12))
+        parts.append(text(left, bottom, address, secondary, size=12))
+    return svg(bottom + 8, "; ".join(summary), parts)
 
 
-def draw_factors(times, dark):
-    """How each factor shortens pykooh's time to ours, on a logarithmic axis: the
-    length of a bar is the factor."""
+def draw_factors(dark):
+    """How each factor shortens pykooh's time to ours on the Linux computer, on a
+    logarithmic axis: the length of a bar is the factor."""
     primary, secondary, gray, accent = colors(dark)
     left, top, slot, height, decade = 190, 8, 44, 20, 66
-    steps = [(name, note, value or times["fast-konno-ohmachi"]) for name, note, value in FACTORS]
+    ours, _, pykoohs, _ = RESULTS[0][2]
+    steps = [(name, note, value or ours) for name, note, value in FACTORS]
     bottom = top + slot * (len(steps) + 2)
 
     def at(seconds):
@@ -277,14 +327,15 @@ def draw_factors(times, dark):
             ]
         )
 
-    end(0, "pykooh", times["pykooh"], 400)
+    end(0, "pykooh", pykoohs, 400)
+
     def carry(seconds, start, stop):
         """The time that one row hands to the next."""
         parts.append(
             f'<path d="M{at(seconds):.1f} {start}V{stop}" stroke="{gray}" stroke-dasharray="2 3"/>'
         )
 
-    before = times["pykooh"]
+    before = pykoohs
     summary = [f"pykooh: {milliseconds(before)} ms"]
     half = height / 2
     for row, (name, note, after) in enumerate(steps, start=1):
@@ -306,7 +357,7 @@ def draw_factors(times, dark):
         before = after
     last = top + slot * (len(steps) + 1.5)
     carry(before, last - slot + half, last - 5)
-    total = f", {ratio(times['pykooh'], before)[:-1]}× faster in total"
+    total = f", {ratio(pykoohs, before)[:-1]}× faster in total"
     end(len(steps) + 1, "Fast Konno-Ohmachi", before, 600, total)
     summary.append(f"Fast Konno-Ohmachi: {milliseconds(before)} ms{total}")
     return svg(bottom + 28, ", ".join(summary), parts)
@@ -314,9 +365,16 @@ def draw_factors(times, dark):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.strip().splitlines()[0])
-    parser.add_argument("--chart", action="store_true", help="redraw the SVG figures")
+    parser.add_argument("--chart", action="store_true", help="only redraw the SVG figures")
     parser.add_argument("--tasks", action="store_true", help="compare other tasks instead")
     arguments = parser.parse_args()
+
+    if arguments.chart:
+        for theme in ("light", "dark"):
+            for name, draw in (("benchmark", draw_times), ("factors", draw_factors)):
+                chart = draw(theme == "dark")
+                (HERE / f"{name}-{theme}.svg").write_text(chart, encoding="utf-8")
+        return
 
     data = sio.loadmat(HERE / "spectrum.mat")
     freq = np.ravel(data["freq"]).astype(np.float64)
@@ -328,12 +386,7 @@ def main():
     if arguments.tasks:
         by_task(freq, spec)
         return
-    times = by_length(freq, spec)
-    if arguments.chart:
-        for theme in ("light", "dark"):
-            for name, draw in (("benchmark", draw_times), ("factors", draw_factors)):
-                chart = draw(times, theme == "dark")
-                (HERE / f"{name}-{theme}.svg").write_text(chart, encoding="utf-8")
+    by_length(freq, spec)
 
 
 if __name__ == "__main__":
