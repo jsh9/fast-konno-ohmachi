@@ -119,8 +119,9 @@ impl Cores {
 
     /// Threads worth using for about `nanoseconds` of work on one core.
     fn workers(self, nanoseconds: f64) -> usize {
-        /// Work that makes up for starting a thread.
-        const WORK_PER_THREAD: f64 = 100_000.0;
+        /// Work that clearly makes up for starting a thread and for the cold
+        /// caches it begins with.
+        const WORK_PER_THREAD: f64 = 1_000_000.0;
         let useful = (nanoseconds / WORK_PER_THREAD) as usize;
         if useful <= 1 {
             return 1;
@@ -327,8 +328,7 @@ impl<'a> Problem<'a> {
         /// Half-width of the cut window in `x`. The excess keeps a sample that
         /// lands on the cut in exact arithmetic.
         const REACH: f64 = 3.0 + 1e-9;
-        let ratio = 10f64.powf(REACH / self.bandwidth);
-        let (low, high) = windows(self.freq_in, self.freq_out, ratio);
+        let (low, high) = windows(self.freq_in, self.freq_out, REACH / self.bandwidth);
         Windows {
             pairs: low.iter().zip(&high).map(|(a, b)| b - a).sum::<usize>() as f64,
             empty: (0..low.len()).filter(|&c| low[c] == high[c]).collect(),
@@ -718,7 +718,7 @@ impl Plan {
                         let (a, b) = out.split_at_mut(n_out);
                         grid.apply_pair(freq_in, freq_out, factor, [row(r), row(r + 1)], [a, b]);
                     } else {
-                        grid.apply(freq_in, freq_out, factor, row(r), out);
+                        grid.apply(freq_in, freq_out, factor, row(r), out, workers);
                     }
                 }
             }

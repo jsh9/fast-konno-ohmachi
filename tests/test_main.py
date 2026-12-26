@@ -1,4 +1,5 @@
 import copy
+import importlib.metadata
 import pickle
 from pathlib import Path
 
@@ -313,6 +314,56 @@ def test_extreme_frequencies(lowest, method):
 
 
 @pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("bandwidth", [0.004, 0.009, 1.0, 40.0])
+@pytest.mark.parametrize("ends", [(1e-200, 1e200), (1e-290, 1e200), (1e-300, 1e300)])
+@pytest.mark.parametrize("n", [10, 2000])
+def test_axes_whose_frequency_ratio_overflows(n, ends, bandwidth, method):
+    freq = np.geomspace(*ends, n)
+    signal = np.random.default_rng(6).uniform(1, 2, n)
+    pick = np.unique(np.linspace(0, n - 1, 25).astype(int))
+    reference = _reference(signal, freq, freq[pick], bandwidth, method)
+    smoothed = ko.smooth(signal, freq, bandwidth, method=method)
+    np.testing.assert_allclose(smoothed[pick], reference, rtol=1e-9)
+    weights = ko.PrecomputedWeights(freq, bandwidth, method=method)
+    np.testing.assert_allclose(weights.apply(signal), smoothed, rtol=1e-11)
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_smallest_and_largest_float_as_frequencies(method):
+    freq = [5e-324, 1.0, 1.7e308]
+    np.testing.assert_allclose(ko.smooth([1.0, 2.0, 3.0], freq, 40, method=method), [1, 2, 3])
+    lowest = ko.smooth([1.0, 2.0, 3.0], freq, 1e-9, method=method)
+    np.testing.assert_allclose(lowest, [2, 2, 2])
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("start", [1.0, 1.5e-7, 3e200])
+@pytest.mark.parametrize("bandwidth, span", [(1e6, 1e-4), (1e8, 1e-6), (1e12, 1e-10)])
+def test_close_frequencies_at_an_extreme_bandwidth(bandwidth, span, start, method):
+    freq = start * np.linspace(1.0, 1.0 + span, 2000)
+    signal = np.random.default_rng(7).uniform(1, 2, freq.size)
+    smoothed = ko.smooth(signal, freq, bandwidth, method=method)
+    for i in range(0, freq.size, 97):
+        # Differences of these frequencies are exact, those of logarithms are not.
+        x = bandwidth * np.log1p((freq - freq[i]) / freq[i]) / np.log(10)
+        window = np.sinc(x / np.pi) ** 4
+        if method == "truncated":
+            window[np.abs(x) > 3 + 1e-9] = 0
+        # Which samples lie on the cut depends on rounding; they weigh 5e-6.
+        rtol = 1e-9 if method == "exact" or np.abs(np.abs(x) - 3).min() > 1e-3 else 1e-5
+        np.testing.assert_allclose(smoothed[i], window @ signal / window.sum(), rtol=rtol)
+
+
+@pytest.mark.parametrize("bandwidth", [1e7, 1e12, 1e300])
+def test_a_window_narrower_than_the_spacing_returns_the_signal(bandwidth):
+    freq = np.linspace(1.0, 50.0, 500)
+    signal = np.random.default_rng(8).uniform(1, 2, freq.size)
+    np.testing.assert_allclose(ko.smooth(signal, freq, bandwidth), signal, rtol=1e-12)
+    weights = ko.PrecomputedWeights(freq, bandwidth)
+    np.testing.assert_allclose(weights.apply(signal), signal, rtol=1e-12)
+
+
+@pytest.mark.parametrize("method", METHODS)
 def test_sparse_samples_at_a_high_bandwidth(method):
     # Windows here hold one sample or none.
     rng = np.random.default_rng(2)
@@ -367,7 +418,7 @@ def test_exact_with_freq_out_matches_published_sum():
 
 @pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("n_cores", [TWO_CORES, None])
-@pytest.mark.parametrize("repeat", [1, 20])
+@pytest.mark.parametrize("repeat", [1, 100])
 def test_n_cores_do_not_change_the_result(repeat, n_cores, method):
     # Only the longer spectrum is enough work for more than one thread.
     spec, freq = _load_spectrum()
@@ -388,7 +439,8 @@ def test_n_cores_do_not_change_the_result(repeat, n_cores, method):
 def test_apply_many_matches_row_by_row(n_cores, method):
     spec, freq = _load_spectrum()
     rows = [spec, np.sqrt(spec), spec[::-1], np.full_like(spec, spec.mean()), 1e30 * spec]
-    rows = np.vstack(rows)
+    # 65 rows are enough work for several threads, and leave one over.
+    rows = np.vstack(rows * 13)
     weights = ko.PrecomputedWeights(freq, bandwidth=40, method=method)
     batch = weights.apply_many(rows, n_cores=n_cores)
     assert batch.shape == rows.shape
@@ -674,3 +726,7 @@ def test_bad_method_cores_and_shapes_raise():
         weights.apply_many(np.ones((2, freq.size - 1)))
     with pytest.raises(TypeError):
         weights(signal)
+
+
+def test_version_matches_the_package():
+    assert ko.__version__ == importlib.metadata.version("fast-konno-ohmachi")

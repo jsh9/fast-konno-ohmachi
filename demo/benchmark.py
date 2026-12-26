@@ -22,8 +22,15 @@ without installing it.
 """
 
 import argparse
+import os
 import time
 from pathlib import Path
+
+# One core for every library. pykooh's CachedSmoother multiplies matrices with
+# BLAS, which would use all of them, and reads these when NumPy is imported.
+for library in ("OMP", "OPENBLAS", "MKL"):
+    os.environ[f"{library}_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 
 import konnoohmachi
 import numpy as np

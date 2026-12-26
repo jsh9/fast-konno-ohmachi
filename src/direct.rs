@@ -4,21 +4,31 @@
 //! on small problems, where setting up the fast methods costs more than the
 //! sums, and at extreme bandwidths, where the grid would hardly be used.
 
+use std::f64::consts::LN_10;
+
+use crate::cells::{ends, log_ratio};
 use crate::simd::{multiversion, Isa, Simd};
 
 /// `x = b log10(f / reference)` of every sample. Only differences of `x`
 /// matter, and a reference near the middle of the axis keeps the values, and so
-/// their rounding errors, small. It is a power of two, which divides exactly.
+/// their rounding errors, small.
+///
+/// On an axis longer than [`LONGEST_AXIS`] in `x`, even those errors are too
+/// large. Then `x` holds the frequencies, and every pair takes a logarithm.
 pub struct Positions {
     x: Vec<f64>,
     /// The sample `x` starts at.
     first: usize,
-    bandwidth: f64,
+    /// `x` per log frequency ratio.
+    scale: f64,
     reference: f64,
-    /// Beyond this many turns the vector kernels cannot reduce the sine.
-    huge: bool,
+    long: bool,
     isa: Isa,
 }
+
+/// Longer axes would lose more than nine digits of `x`. The grid never gets
+/// that far, so this takes a bandwidth in the millions.
+const LONGEST_AXIS: f64 = 1e7;
 
 /// Which samples an output sums over.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -39,25 +49,38 @@ impl Positions {
         bandwidth: f64,
         (first, end): (usize, usize),
     ) -> Self {
-        let low = freq_in[0].min(freq_out[0]);
-        let high = freq_in[freq_in.len() - 1].max(freq_out[freq_out.len() - 1]);
-        let middle = 0.5 * (low.log2() + high.log2());
-        let reference = middle.round().exp2();
-        Positions {
-            x: freq_in[first..end]
-                .iter()
-                .map(|f| bandwidth * (f / reference).log10())
-                .collect(),
+        let (low, high) = ends(freq_in, freq_out);
+        let mut positions = Positions {
+            x: Vec::new(),
             first,
-            bandwidth,
-            reference,
-            huge: bandwidth * (high.log10() - low.log10()) > 1e12,
+            scale: bandwidth / LN_10,
+            reference: low.sqrt() * high.sqrt(),
+            long: bandwidth / LN_10 * log_ratio(high, low) > LONGEST_AXIS,
             isa,
-        }
+        };
+        let samples = freq_in[first..end].iter();
+        positions.x = samples.map(|&f| positions.of(f)).collect();
+        positions
     }
 
     fn of(&self, frequency: f64) -> f64 {
-        self.bandwidth * (frequency / self.reference).log10()
+        if self.long {
+            frequency
+        } else {
+            self.scale * log_ratio(frequency, self.reference)
+        }
+    }
+
+    /// The weight of a pair on a long axis.
+    fn long_weight(&self, f: f64, fc: f64) -> f64 {
+        let t = self.scale * log_ratio(f, fc);
+        if t == 0.0 {
+            1.0
+        } else if t.is_finite() {
+            (t.sin() / t).powi(4)
+        } else {
+            0.0
+        }
     }
 
     /// `(sum of weight * signal, sum of weight)` at output frequency `fc` over
@@ -66,16 +89,16 @@ impl Positions {
         let x = &self.x[from - self.first..to - self.first];
         let signal = &signal[from..to];
         let y = self.of(fc);
-        match window {
-            Window::Exact if self.huge => {
-                let mut sums = [0.0; 2];
-                for (x, s) in x.iter().zip(signal) {
-                    let weight = plain_weight(x - y);
-                    sums[0] += weight * s;
-                    sums[1] += weight;
-                }
-                sums
+        if self.long {
+            let mut sums = [0.0; 2];
+            for (&f, s) in x.iter().zip(signal) {
+                let weight = self.long_weight(f, fc);
+                sums[0] += weight * s;
+                sums[1] += weight;
             }
+            return sums;
+        }
+        match window {
             Window::Exact => sum_exact(self.isa, x, signal, y),
             Window::Cut => sum_cut(self.isa, x, signal, y),
         }
@@ -85,23 +108,16 @@ impl Positions {
     pub fn weights(&self, window: Window, fc: f64, from: usize, to: usize, weights: &mut [f64]) {
         let x = &self.x[from - self.first..to - self.first];
         let y = self.of(fc);
-        match window {
-            Window::Exact if self.huge => {
-                for (weight, x) in weights.iter_mut().zip(x) {
-                    *weight = plain_weight(x - y);
-                }
+        if self.long {
+            for (weight, &f) in weights.iter_mut().zip(x) {
+                *weight = self.long_weight(f, fc);
             }
+            return;
+        }
+        match window {
             Window::Exact => weights_exact(self.isa, x, y, weights),
             Window::Cut => weights_cut(self.isa, x, y, weights),
         }
-    }
-}
-
-fn plain_weight(t: f64) -> f64 {
-    if t == 0.0 {
-        1.0
-    } else {
-        (t.sin() / t).powi(4)
     }
 }
 
@@ -256,7 +272,8 @@ mod tests {
                     };
                     let mut expected = [0.0; 2];
                     for ((x, s), w) in x.iter().zip(&signal).zip(&weights) {
-                        let plain = plain_weight(x - y);
+                        let t = x - y;
+                        let plain = if t == 0.0 { 1.0 } else { (t.sin() / t).powi(4) };
                         assert!((w - plain).abs() < 2e-15, "{isa:?} {window:?} {x} {y}");
                         expected[0] += plain * s;
                         expected[1] += plain;

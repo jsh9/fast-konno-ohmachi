@@ -17,18 +17,36 @@ pub struct Run {
     pub end: usize,
 }
 
-/// Widest cell, as a log frequency ratio, on which the frequency is the
-/// polynomial coordinate. Wider cells, which take a very low bandwidth, bend
-/// the logarithm too much, and use `x` instead.
-const WIDEST_LINEAR_CELL: f64 = 0.2;
+/// Widths of a cell, as a log frequency ratio, for which the frequency is the
+/// polynomial coordinate. Other cells use `x` instead: wider ones, which take a
+/// very low bandwidth, bend the logarithm too much, and in narrower ones the
+/// frequencies share so many digits that their place in the cell is lost.
+const LINEAR_WIDTHS: std::ops::RangeInclusive<f64> = 1e-4..=0.2;
 /// Frequencies between which a cell's width and its inverse stay finite.
 const LINEAR_FREQUENCIES: std::ops::Range<f64> = 1e-280..1e280;
+/// Longest axis, as a log frequency ratio, whose ratio is a finite number.
+const LONGEST_LINEAR_AXIS: f64 = 600.0;
+
+/// `ln(f / reference)`, accurate for close frequencies and finite for distant
+/// ones.
+pub fn log_ratio(f: f64, reference: f64) -> f64 {
+    let ratio = f / reference;
+    if (0.5..=2.0).contains(&ratio) {
+        // The difference of two values this close is exact.
+        ((f - reference) / reference).ln_1p()
+    } else if ratio.is_normal() {
+        ratio.ln()
+    } else {
+        f.ln() - reference.ln()
+    }
+}
 
 /// `freq_in` and `freq_out` sorted into common cells.
 pub struct Cells {
     edges: Vec<f64>,
-    /// `x` in cells instead of the frequency, when cells are too wide. The
-    /// second vector is empty when the outputs are the inputs.
+    /// `x` in cells instead of the frequency, outside [`LINEAR_WIDTHS`] and for
+    /// extreme frequencies. The second vector is empty when the outputs are the
+    /// inputs.
     coordinates: Option<[Vec<f64>; 2]>,
     same: bool,
     /// Log frequency ratio across one cell.
@@ -77,9 +95,21 @@ impl<'a> Axis<'a> {
 
 /// How many cells of width `step` in `x` the two axes span.
 pub fn cell_count(freq_in: &[f64], freq_out: &[f64], bandwidth: f64, step: f64) -> f64 {
-    let low = freq_in[0].min(freq_out[0]);
-    let high = freq_in[freq_in.len() - 1].max(freq_out[freq_out.len() - 1]);
-    (bandwidth / step * (high.log10() - low.log10())).floor() + 1.0
+    let (low, high) = ends(freq_in, freq_out);
+    (log_ratio(high, low) / cell_width(bandwidth, step)).floor() + 1.0
+}
+
+/// Lowest and highest frequency of two axes.
+pub fn ends(freq_in: &[f64], freq_out: &[f64]) -> (f64, f64) {
+    (
+        freq_in[0].min(freq_out[0]),
+        freq_in[freq_in.len() - 1].max(freq_out[freq_out.len() - 1]),
+    )
+}
+
+/// Log frequency ratio across a cell of width `step` in `x`.
+fn cell_width(bandwidth: f64, step: f64) -> f64 {
+    step * std::f64::consts::LN_10 / bandwidth
 }
 
 /// `first * exp(i * width)` for `i < count`, with few calls to `exp`.
@@ -107,13 +137,13 @@ impl Cells {
         count: usize,
         same: bool,
     ) -> Self {
-        let low = freq_in[0].min(freq_out[0]);
-        let width = step * std::f64::consts::LN_10 / bandwidth;
-        let high = freq_in[freq_in.len() - 1].max(freq_out[freq_out.len() - 1]);
-        let linear = width <= WIDEST_LINEAR_CELL
+        let (low, high) = ends(freq_in, freq_out);
+        let width = cell_width(bandwidth, step);
+        let linear = LINEAR_WIDTHS.contains(&width)
             && LINEAR_FREQUENCIES.contains(&low)
-            && LINEAR_FREQUENCIES.contains(&high);
-        let position = |f: &f64| (f / low).ln() / width;
+            && LINEAR_FREQUENCIES.contains(&high)
+            && log_ratio(high, low) < LONGEST_LINEAR_AXIS;
+        let position = |f: &f64| log_ratio(*f, low) / width;
         let mut cells = Cells {
             edges: if linear {
                 geometric(low, width, count + 1)

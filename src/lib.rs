@@ -327,5 +327,6 @@ impl PrecomputedWeights {
 fn fast_konno_ohmachi(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(smooth, m)?)?;
     m.add_class::<PrecomputedWeights>()?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

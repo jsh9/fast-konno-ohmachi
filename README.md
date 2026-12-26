@@ -117,7 +117,7 @@ This is equivalent to hvsrpy, and to pykooh with `simplified=True`. It is slower
 smoothed = ko.smooth(spectrum, freq, bandwidth=40, n_cores=None)  # None: all cores
 ```
 
-This only makes a difference for spectra with more than about 50,000 points. The result does not depend on the number of cores.
+A second core is only used where it saves time, which is above about 700,000 points, or 80,000 points with `method="truncated"`. The result does not depend on the number of cores.
 
 ## 4. Examples
 
@@ -181,7 +181,7 @@ The shorter spectra consist of every 30th, 10th, and 3rd point of the record.
 - For 15,000 points, the time of fast-konno-ohmachi differs by less than 30% between the three computers, while pykooh is 2.7 times and obspy 5.3 times faster on macOS than on Linux. The speedup is therefore smaller on macOS.
 - With fewer outputs the speedup is smaller. For 419 output frequencies, which is 100 per decade, fast-konno-ohmachi takes 0.0693 ms and pykooh takes 187 ms on the Linux computer, a factor of 2,700.
 - With AVX2 instead of AVX-512, fast-konno-ohmachi takes 0.106 ms for 15,000 points on the Linux computer, and with neither it takes 0.233 ms.
-- The first call in a process takes about 0.5 ms more, mostly to plan a Fourier transform that later calls reuse.
+- The first call in a process takes about 0.5 ms more, mostly to plan a Fourier transform that later calls reuse. With the truncated window it takes one to three milliseconds more, mostly to obtain memory that later calls reuse.
 
 ### 5.2. One spectrum, truncated window
 

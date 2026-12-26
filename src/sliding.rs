@@ -91,15 +91,19 @@ pub struct Sliding {
     isa: Isa,
 }
 
-/// Samples `low[c]..high[c]` have a frequency within a factor `ratio` of output
-/// `c`.
-pub fn windows(freq_in: &[f64], freq_out: &[f64], ratio: f64) -> (Vec<usize>, Vec<usize>) {
-    let inverse = 1.0 / ratio;
+/// Samples `low[c]..high[c]` have a frequency within a factor `10^decades` of
+/// output `c`.
+pub fn windows(freq_in: &[f64], freq_out: &[f64], decades: f64) -> (Vec<usize>, Vec<usize>) {
+    // The factor itself overflows from 308 decades on, but frequencies can be
+    // twice as far apart. Its fourth root only does when all are in reach.
+    let root = 10f64.powf(0.25 * decades);
+    let inverse = 1.0 / root;
     let mut low = Vec::with_capacity(freq_out.len());
     let mut high = Vec::with_capacity(freq_out.len());
     let (mut from, mut to) = (0, 0);
     for &fc in freq_out {
-        let (least, most) = (fc * inverse, fc * ratio);
+        let least = fc * inverse * inverse * inverse * inverse;
+        let most = fc * root * root * root * root;
         while from < freq_in.len() && freq_in[from] < least {
             from += 1;
         }
@@ -517,8 +521,7 @@ mod tests {
     use crate::direct::{Positions, Window};
 
     fn sliding(isa: Isa, freq_in: &[f64], freq_out: &[f64], bandwidth: f64) -> Sliding {
-        let ratio = 10f64.powf((3.0 + 1e-9) / bandwidth);
-        let (low, high) = windows(freq_in, freq_out, ratio);
+        let (low, high) = windows(freq_in, freq_out, (3.0 + 1e-9) / bandwidth);
         let count = cell_count(freq_in, freq_out, bandwidth, CUT_STEP) as usize;
         let same = freq_in == freq_out;
         let cells = Cells::new(isa, freq_in, freq_out, bandwidth, CUT_STEP, count, same);
@@ -543,7 +546,7 @@ mod tests {
     fn windows_are_the_samples_within_the_ratio() {
         let freq_in = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let freq_out = [0.1, 1.0, 1.9, 4.0, 7.9, 100.0];
-        let (low, high) = windows(&freq_in, &freq_out, 2.0);
+        let (low, high) = windows(&freq_in, &freq_out, 2.0001f64.log10());
         assert_eq!(low, [0, 0, 0, 1, 3, 8]);
         assert_eq!(high, [0, 2, 3, 8, 8, 8]);
     }
@@ -551,7 +554,7 @@ mod tests {
     #[test]
     fn groups_share_a_split_inside_every_window() {
         let freq: Vec<f64> = (1..=500).map(|i| f64::from(i) * 0.1).collect();
-        let (low, high) = windows(&freq, &freq, 1.2);
+        let (low, high) = windows(&freq, &freq, 1.2f64.log10());
         let groups = group(&low, &high);
         assert!(groups.len() > 10);
         let mut next = 0;

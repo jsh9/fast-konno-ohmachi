@@ -164,24 +164,34 @@ impl Grid {
         workers: usize,
     ) -> f64 {
         let [total, weight] = self.nodes(scatter_weighted, freq_in, [signal], workers);
+        let least = Mutex::new(f64::INFINITY);
+        self.gather(freq_out, out, workers, |axis, piece| {
+            let found = gather_ratio(self.isa, axis, &self.stencil, [&total, &weight], piece);
+            let mut least = least.lock().expect("smallest weight");
+            *least = least.min(found);
+        });
+        least.into_inner().expect("smallest weight")
+    }
+
+    /// Calls `read` for pieces of the output axis with their part of `out`.
+    fn gather(
+        &self,
+        freq_out: &[f64],
+        out: &mut [f64],
+        workers: usize,
+        read: impl Fn(Axis<'_>, &mut [f64]) + Sync,
+    ) {
         let output = self.cells.output(freq_out);
         let ranges = tasks(output.runs);
         let lengths = ranges
             .iter()
             .map(|&(a, b)| output.runs[b - 1].end - output.runs[a].start);
         let pieces = split_lengths(out, lengths);
-        let least = Mutex::new(f64::INFINITY);
         for_each(
             workers,
             ranges.into_iter().zip(pieces).collect(),
-            |((from, to), piece)| {
-                let axis = output.slice(from, to);
-                let found = gather_ratio(self.isa, axis, &self.stencil, [&total, &weight], piece);
-                let mut least = least.lock().expect("smallest weight");
-                *least = least.min(found);
-            },
+            |((from, to), piece)| read(output.slice(from, to), piece),
         );
-        least.into_inner().expect("smallest weight")
     }
 
     /// The sum of weights at every output.
@@ -209,10 +219,12 @@ impl Grid {
         factor: &[f64],
         signal: &[f64],
         out: &mut [f64],
+        workers: usize,
     ) {
-        let [total] = self.nodes(scatter_1, freq_in, [signal], 1);
-        let output = self.cells.output(freq_out);
-        gather_scaled_1(self.isa, output, &self.stencil, [&total], factor, [out]);
+        let [total] = self.nodes(scatter_1, freq_in, [signal], workers);
+        self.gather(freq_out, out, workers, |axis, piece| {
+            gather_scaled_1(self.isa, axis, &self.stencil, [&total], factor, [piece]);
+        });
     }
 
     /// [`Grid::apply`] on two signals at once, with the same results.
@@ -631,7 +643,8 @@ unsafe fn gather_ratio_body<S: Simd>(
     lanes.iter().fold(f64::INFINITY, |a, &b| a.min(b))
 }
 
-/// `out[r][j] = total * factor[j]` for the total each grid holds at output `j`.
+/// `out[r][j - start] = total * factor[j]` for the total each grid holds at every
+/// output `j` of `axis`, which starts at `start`.
 #[inline(always)]
 unsafe fn gather_scaled_body<S: Simd, const R: usize>(
     axis: Axis<'_>,
@@ -640,12 +653,16 @@ unsafe fn gather_scaled_body<S: Simd, const R: usize>(
     factor: &[f64],
     out: [&mut [f64]; R],
 ) {
+    let start = axis.runs[0].start;
     for (grid, out) in grids.iter().zip(&out) {
-        axis.check(out.len().min(factor.len()), grid.len() + 1 - STENCIL);
+        axis.check(
+            (start + out.len()).min(factor.len()),
+            grid.len() + 1 - STENCIL,
+        );
     }
     let x = axis.x.as_ptr();
     let factor = factor.as_ptr();
-    let out = out.map(|out| out.as_mut_ptr());
+    let out = out.map(|out| out.as_mut_ptr().wrapping_sub(start));
     for run in axis.runs {
         let (middle, scale) = axis.frame(run);
         if is_short::<S>(run) {
@@ -654,7 +671,7 @@ unsafe fn gather_scaled_body<S: Simd, const R: usize>(
                 let weights = stencil_weights::<S>(stencil, v);
                 for r in 0..R {
                     let total = weigh::<S>(&weights, grids[r].as_ptr().add(run.cell));
-                    *out[r].add(j) = total * *factor.add(j);
+                    *out[r].wrapping_add(j) = total * *factor.add(j);
                 }
             }
             continue;
@@ -672,7 +689,7 @@ unsafe fn gather_scaled_body<S: Simd, const R: usize>(
             let scaled = S::load(factor.add(j));
             for r in 0..R {
                 let total = polynomial::<S>(&totals[r], v, v2);
-                S::store(out[r].add(j), S::mul(total, scaled));
+                S::store(out[r].wrapping_add(j), S::mul(total, scaled));
             }
             j += S::N;
         }
@@ -683,7 +700,7 @@ unsafe fn gather_scaled_body<S: Simd, const R: usize>(
             let scaled = S::load_first(factor.add(j), left);
             for r in 0..R {
                 let total = polynomial::<S>(&totals[r], v, v2);
-                S::store_first(out[r].add(j), S::mul(total, scaled), left);
+                S::store_first(out[r].wrapping_add(j), S::mul(total, scaled), left);
             }
         }
     }
@@ -768,8 +785,8 @@ mod tests {
 
             let factor = vec![0.5; n];
             let mut single = [vec![0.0; n], vec![0.0; n]];
-            grid.apply(&freq, &freq, &factor, &a, &mut single[0]);
-            grid.apply(&freq, &freq, &factor, &b, &mut single[1]);
+            grid.apply(&freq, &freq, &factor, &a, &mut single[0], 1);
+            grid.apply(&freq, &freq, &factor, &b, &mut single[1], 2);
             let mut pair = [vec![0.0; n], vec![0.0; n]];
             let [c, d] = &mut pair;
             grid.apply_pair(&freq, &freq, &factor, [&a, &b], [c, d]);

@@ -22,6 +22,7 @@ This version is a complete rewrite in Rust with a new algorithm, band-limited gr
 - `method="truncated"`, which truncates the window like hvsrpy, and like pykooh with `simplified=True`. The default, `method="exact"`, uses the full window.
 - `PrecomputedWeights`, to smooth many spectra with the same frequencies.
 - Pre-built packages for Linux, macOS, and Windows, on x86-64 and arm64 processors. An installation from source requires Rust.
+- Type hints, and `__version__`.
 - Tests with recorded earthquakes, against reference values from obspy, pykooh, konnoohmachi, hvsrpy, and the published formula.
 
 ### Changed
