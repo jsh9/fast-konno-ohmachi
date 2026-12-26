@@ -15,7 +15,7 @@ import fast_konno_ohmachi as ko
 from .records import INTERVAL, SPECTRA, el_centro, mexico_city, spectrum_of
 
 BANDWIDTHS = [10, 20, 40, 100, 188.5]
-METHODS = {"exact": "exact", "cut": "approx"}
+METHODS = {"exact": "exact", "cut": "truncated"}
 # Largest relative error at any output. The cut window is a sum of cosines that
 # is good to about 1e-12 of the largest sample in the window, and a quiet output
 # next to a loud peak magnifies that.

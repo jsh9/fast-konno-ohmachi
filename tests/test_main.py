@@ -13,7 +13,7 @@ SPECTRUM = Path(__file__).resolve().parents[1] / "demo" / "spectrum.mat"
 # NumPy 2 renamed trapz to trapezoid; the wheel runs on NumPy 1.x as well.
 _trapezoid = getattr(np, "trapezoid", None) or np.trapz
 
-# Pointwise error of method="approx" against method="exact", as a fraction of
+# Pointwise error of method="truncated" against method="exact", as a fraction of
 # the peak of the exact smooth, on the Tohoku record in demo/. The measured
 # gap is 1.5e-3 to 1.9e-3 for bandwidths 20 to 80 and 4.0e-3 at 10; these are
 # about 2.5 times that, so a change that doubles the truncation error fails.
@@ -35,7 +35,7 @@ DOWNSAMPLED_THRESHOLDS = [
 ]
 
 
-METHODS = ["exact", "approx"]
+METHODS = ["exact", "truncated"]
 
 
 def _accepts_n_cores(n_cores):
@@ -77,7 +77,7 @@ def _assert_close(expected, actual, thres):
 def _reference(signal, freq_in, freq_out, bandwidth, method):
     """Published window, summed in NumPy.
 
-    ``approx`` keeps samples with ``|b log10(f / fc)| <= 3 + 1e-9``, the cutoff
+    ``truncated`` keeps samples with ``|b log10(f / fc)| <= 3 + 1e-9``, the cutoff
     the library uses. An output with no sample in that range uses the full
     exact window.
     """
@@ -88,7 +88,7 @@ def _reference(signal, freq_in, freq_out, bandwidth, method):
     out = np.empty(freq_out.shape, dtype=np.float64)
     for i, fc in enumerate(freq_out):
         x = bandwidth * (log_in - np.log10(fc))
-        if method == "approx":
+        if method == "truncated":
             keep = np.abs(x) <= 3.0 + 1e-9
             if not np.any(keep):
                 keep = np.ones(freq_in.shape, dtype=bool)
@@ -104,29 +104,29 @@ def _reference(signal, freq_in, freq_out, bandwidth, method):
 
 
 @pytest.mark.parametrize("bandwidth, thres", NATIVE_THRESHOLDS)
-def test_approx_matches_exact_on_native_record(bandwidth, thres):
+def test_truncated_matches_exact_on_native_record(bandwidth, thres):
     spec, freq = _load_spectrum()
     exact = ko.smooth(spec, freq, bandwidth, method="exact", n_cores=None)
-    approx = ko.smooth(spec, freq, bandwidth=bandwidth, method="approx", n_cores=1)
-    _assert_close(expected=exact, actual=approx, thres=thres)
+    truncated = ko.smooth(spec, freq, bandwidth=bandwidth, method="truncated", n_cores=1)
+    _assert_close(expected=exact, actual=truncated, thres=thres)
 
 
 @pytest.mark.parametrize("step", [2, 5, 10])
 @pytest.mark.parametrize("bandwidth, thres", DOWNSAMPLED_THRESHOLDS)
-def test_approx_matches_exact_on_downsampled_record(step, bandwidth, thres):
+def test_truncated_matches_exact_on_downsampled_record(step, bandwidth, thres):
     spec, freq = _load_spectrum()
     spec, freq = spec[::step], freq[::step]
     exact = ko.smooth(spec, freq, bandwidth, method="exact", n_cores=None)
-    approx = ko.smooth(spec, freq, bandwidth=bandwidth, method="approx", n_cores=1)
-    _assert_close(expected=exact, actual=approx, thres=thres)
+    truncated = ko.smooth(spec, freq, bandwidth=bandwidth, method="truncated", n_cores=1)
+    _assert_close(expected=exact, actual=truncated, thres=thres)
 
 
 def test_precomputed_weights_match_smooth_for_two_spectra():
     spec, freq = _load_spectrum()
     other = np.sqrt(spec)
-    weights = ko.PrecomputedWeights(freq, bandwidth=40, method="approx")
+    weights = ko.PrecomputedWeights(freq, bandwidth=40, method="truncated")
     for signal in (spec, other):
-        direct = ko.smooth(signal, freq, bandwidth=40, method="approx", n_cores=None)
+        direct = ko.smooth(signal, freq, bandwidth=40, method="truncated", n_cores=None)
         cached = weights.apply(signal, n_cores=None)
         np.testing.assert_allclose(cached, direct, rtol=1e-9, atol=1e-12)
 
@@ -143,37 +143,37 @@ def test_precomputed_weights_follow_freq_out(method):
     np.testing.assert_allclose(cached, direct, rtol=1e-9, atol=1e-12)
 
 
-def test_empty_approx_window_uses_the_exact_sum():
+def test_empty_truncated_window_uses_the_exact_sum():
     freq = np.arange(1.0, 11.0)
     freq_out = np.array([1.5, 2.0, 5.5])
     constant = ko.smooth(
-        np.ones(freq.size), freq, bandwidth=100, freq_out=freq_out, method="approx"
+        np.ones(freq.size), freq, bandwidth=100, freq_out=freq_out, method="truncated"
     )
     assert np.isfinite(constant).all()
     np.testing.assert_allclose(constant, 1.0)
 
     signal = np.linspace(0.2, 1.7, freq.size)
-    approx = ko.smooth(signal, freq, bandwidth=100, freq_out=freq_out, method="approx")
+    truncated = ko.smooth(signal, freq, bandwidth=100, freq_out=freq_out, method="truncated")
     exact = ko.smooth(signal, freq, bandwidth=100, freq_out=freq_out, method="exact")
-    assert np.isfinite(approx).all()
-    np.testing.assert_allclose(approx[[0, 2]], exact[[0, 2]], rtol=1e-12, atol=1e-12)
-    reference = _reference(signal, freq, freq_out, 100, "approx")
-    np.testing.assert_allclose(approx, reference, rtol=1e-8, atol=1e-10)
-    weights = ko.PrecomputedWeights(freq, bandwidth=100, freq_out=freq_out, method="approx")
-    np.testing.assert_allclose(weights.apply(signal), approx, rtol=1e-12, atol=1e-12)
+    assert np.isfinite(truncated).all()
+    np.testing.assert_allclose(truncated[[0, 2]], exact[[0, 2]], rtol=1e-12, atol=1e-12)
+    reference = _reference(signal, freq, freq_out, 100, "truncated")
+    np.testing.assert_allclose(truncated, reference, rtol=1e-8, atol=1e-10)
+    weights = ko.PrecomputedWeights(freq, bandwidth=100, freq_out=freq_out, method="truncated")
+    np.testing.assert_allclose(weights.apply(signal), truncated, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.parametrize("bandwidth", [20, 30, 60, 100])
 def test_window_edge_is_consistent_on_integer_tap_grids(bandwidth):
     freq = np.logspace(0, 2, 201)
     signal = np.sin(np.log(freq)) ** 2 + 0.3
-    direct = ko.smooth(signal, freq, bandwidth=bandwidth, method="approx")
+    direct = ko.smooth(signal, freq, bandwidth=bandwidth, method="truncated")
     weights = ko.PrecomputedWeights(
-        freq, bandwidth=bandwidth, freq_out=freq[:-1], method="approx"
+        freq, bandwidth=bandwidth, freq_out=freq[:-1], method="truncated"
     )
     cached = weights.apply(signal)
     np.testing.assert_allclose(direct[:-1], cached, rtol=1e-12, atol=1e-12)
-    reference = _reference(signal, freq, freq, bandwidth, "approx")
+    reference = _reference(signal, freq, freq, bandwidth, "truncated")
     np.testing.assert_allclose(direct, reference, rtol=1e-8, atol=1e-8)
 
 
@@ -195,27 +195,27 @@ def test_tiny_bandwidth_averages_every_sample(n, method):
 def test_window_wider_than_the_grid_matches_pointwise(bandwidth):
     freq = np.logspace(0, 1, 50)
     signal = np.sin(np.log(freq)) ** 2 + 0.3
-    direct = ko.smooth(signal, freq, bandwidth=bandwidth, method="approx")
-    reference = _reference(signal, freq, freq, bandwidth, "approx")
+    direct = ko.smooth(signal, freq, bandwidth=bandwidth, method="truncated")
+    reference = _reference(signal, freq, freq, bandwidth, "truncated")
     np.testing.assert_allclose(direct, reference, rtol=1e-8, atol=1e-10)
 
     fewer = ko.PrecomputedWeights(
-        freq, bandwidth=bandwidth, freq_out=freq[:-1], method="approx"
+        freq, bandwidth=bandwidth, freq_out=freq[:-1], method="truncated"
     )
     np.testing.assert_allclose(direct[:-1], fewer.apply(signal), rtol=1e-12, atol=1e-12)
-    cached = ko.PrecomputedWeights(freq, bandwidth=bandwidth, method="approx")
+    cached = ko.PrecomputedWeights(freq, bandwidth=bandwidth, method="truncated")
     np.testing.assert_allclose(cached.apply(signal), direct, rtol=1e-12)
 
 
 def _two_sample_window(bandwidth, method):
     x = bandwidth * np.log10(2.0)
-    if method == "approx" and abs(x) > 3.0:
+    if method == "truncated" and abs(x) > 3.0:
         return 0.0
     return (np.sin(x) / x) ** 4
 
 
 @pytest.mark.parametrize("scale", [1.0, 1e-20])
-@pytest.mark.parametrize("bandwidth, method", [(40, "exact"), (2, "exact"), (2, "approx")])
+@pytest.mark.parametrize("bandwidth, method", [(40, "exact"), (2, "exact"), (2, "truncated")])
 def test_two_close_small_frequencies_keep_their_window(scale, bandwidth, method):
     freq = np.array([1.0, 2.0]) * scale
     signal = np.array([0.0, 1.0])
@@ -254,7 +254,7 @@ def test_smoothing_is_invariant_to_frequency_scale(n_in, n_out, method):
 
 @pytest.mark.parametrize("scale", [1.0, 1e-20])
 def test_single_sample_and_constant_signal_survive_small_frequencies(scale):
-    for method in ("approx", "exact"):
+    for method in ("truncated", "exact"):
         single = ko.smooth([5.0], [scale], method=method)
         np.testing.assert_array_equal(single, [5.0])
         freq = np.array([1.0, 1.5, 4.0, 9.0]) * scale
@@ -282,7 +282,7 @@ def test_long_record_matches_the_published_sum(bandwidth, method):
     spec, freq = _load_spectrum()
     pick = np.unique(np.geomspace(1, freq.size, 60).astype(int)) - 1
     reference = _reference(spec, freq, freq[pick], bandwidth, method)
-    # "approx" expands its window in cosines, to about 1e-12 of the largest
+    # "truncated" expands its window in cosines, to about 1e-12 of the largest
     # sample in the window, which here is up to 100 times the result.
     rtol = 1e-11 if method == "exact" else 1e-9
     for freq_out, chosen in ((None, pick), (freq[pick], slice(None))):
@@ -343,7 +343,7 @@ def test_outputs_far_from_every_sample():
 def test_exact_matches_published_sum_on_a_short_grid():
     freq = np.linspace(0.2, 12.0, 90)
     signal = np.cos(freq) ** 2 + 0.1
-    for method in ("exact", "approx"):
+    for method in ("exact", "truncated"):
         direct = ko.smooth(signal, freq, bandwidth=15.5, method=method, n_cores=None)
         weights = ko.PrecomputedWeights(freq, bandwidth=15.5, method=method)
         cached = weights.apply(signal, n_cores=1)
@@ -529,7 +529,7 @@ def test_precomputed_weights_report_their_parameters():
     assert weights.method == "exact"
     np.testing.assert_array_equal(weights.freq_in, freq)
     np.testing.assert_array_equal(weights.freq_out, freq[::50])
-    assert ko.PrecomputedWeights(freq, method="approx").method == "approx"
+    assert ko.PrecomputedWeights(freq, method="truncated").method == "truncated"
     text = repr(weights)
     assert text.startswith("PrecomputedWeights(")
     assert "bandwidth=40.0," in repr(ko.PrecomputedWeights(freq))

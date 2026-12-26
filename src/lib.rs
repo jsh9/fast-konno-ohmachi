@@ -141,12 +141,12 @@ fn matrix_out(
 ///     Konno-Ohmachi bandwidth ``b``. Lower values smooth more. Default is 40.
 /// freq_out : array-like, optional
 ///     Frequencies at which to write the smooth. Defaults to ``freq_in``.
-/// method : {"exact", "approx"}, optional
+/// method : {"exact", "truncated"}, optional
 ///     ``"exact"`` sums the published window over every input frequency.
-///     ``"approx"`` cuts the window at ``|b log10(f / fc)| = 3``, its main
-///     lobe, as some other implementations do. It is slower on all but short
-///     spectra. An output frequency with no input sample inside the cut uses
-///     the full window instead. Default is ``"exact"``.
+///     ``"truncated"`` truncates the window at ``|b log10(f / fc)| = 3``, its
+///     main lobe, as some other implementations do. It is slower on all but
+///     short spectra. An output frequency with no input sample inside the
+///     truncated window uses the full window instead. Default is ``"exact"``.
 /// n_cores : int or None, optional
 ///     How many cores to use. ``None`` uses every logical CPU available to
 ///     the process. A value below 1 or above that count raises
@@ -245,7 +245,7 @@ impl PrecomputedWeights {
         self.plan.bandwidth
     }
 
-    /// ``"approx"`` or ``"exact"``.
+    /// ``"exact"`` or ``"truncated"``.
     #[getter]
     fn method(&self) -> &'static str {
         self.plan.method.name()

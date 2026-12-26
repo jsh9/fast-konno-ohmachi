@@ -1,6 +1,6 @@
 //! The cut window in time linear in the number of samples and outputs.
 //!
-//! `method="approx"` keeps samples with `|x_j - y| <= 3`, where `x = b
+//! `method="truncated"` keeps samples with `|x_j - y| <= 3`, where `x = b
 //! log10(f)`. On that range the window is a sum of a few cosines with positive
 //! weights,
 //!

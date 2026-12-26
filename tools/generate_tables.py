@@ -24,7 +24,7 @@ MOMENTS = 12
 # Tabulated grid kernel, and the terms and period of the series beyond it.
 KERNEL_NEAR = 128
 KERNEL_TERMS = 16
-# Cosines that represent sinc^4 on the cut window of method="approx".
+# Cosines that represent sinc^4 on the cut window of method="truncated".
 COSINES = 8
 
 

@@ -4,8 +4,8 @@ A Python library for the spectral smoothing of [Konno and Ohmachi (1998)](https:
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="demo/benchmark-dark.svg">
-    <img alt="Bar chart of the time to smooth a 15,000-point spectrum. Linux: fast-konno-ohmachi 0.0000836 s, konnoohmachi 4.48 s, pykooh 6.63 s, obspy 19.7 s. Windows: fast-konno-ohmachi 0.000106 s, konnoohmachi 3.21 s, pykooh 5.25 s, obspy 8.52 s. macOS: fast-konno-ohmachi 0.000100 s, konnoohmachi 3.16 s, pykooh 2.42 s, obspy 3.72 s." src="demo/benchmark-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/benchmark-dark.svg">
+    <img alt="Bar chart of the time to smooth a 15,000-point spectrum. Linux: fast-konno-ohmachi 0.0000836 s, konnoohmachi 4.48 s, pykooh 6.63 s, obspy 19.7 s. Windows: fast-konno-ohmachi 0.000106 s, konnoohmachi 3.21 s, pykooh 5.25 s, obspy 8.52 s. macOS: fast-konno-ohmachi 0.000100 s, konnoohmachi 3.16 s, pykooh 2.42 s, obspy 3.72 s." src="https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/benchmark-light.svg">
   </picture>
 </p>
 
@@ -23,8 +23,8 @@ There are two independent factors that contribute to the speed: an efficient imp
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="demo/factors-dark.svg">
-    <img alt="Contribution of each factor: pykooh takes 6,630 ms. Rust makes it 1.2 times faster, kernel optimization 4 times, SIMD 8 times, and band-limited gridding 2,100 times. Fast Konno-Ohmachi takes 0.0836 ms, 79,000 times faster in total." src="demo/factors-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/factors-dark.svg">
+    <img alt="Contribution of each factor: pykooh takes 6,630 ms. Rust makes it 1.2 times faster, kernel optimization 4 times, SIMD 8 times, and band-limited gridding 2,100 times. Fast Konno-Ohmachi takes 0.0836 ms, 79,000 times faster in total." src="https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/factors-light.svg">
   </picture>
 </p>
 
@@ -104,7 +104,7 @@ smoothed_first = weights.apply(spectra[0])  # only one
 The window of Konno and Ohmachi (1998) extends over all frequencies. Some programs truncate it to its central peak, where `|b log10(f / fc)| <= 3`. To reproduce their results:
 
 ```python
-smoothed = ko.smooth(spectrum, freq, bandwidth=40, method="approx")
+smoothed = ko.smooth(spectrum, freq, bandwidth=40, method="truncated")
 ```
 
 This is equivalent to hvsrpy, and to pykooh with `simplified=True`. It is slower than the default, `method="exact"`, on all but short spectra.
@@ -127,19 +127,19 @@ The figures show the raw Fourier amplitude spectrum in gray, and the smoothed sp
 
 The El Centro record.
 
-![Acceleration at El Centro in 1940, and its spectrum before and after smoothing](demo/example-el-centro-1940.png)
+![Acceleration at El Centro in 1940, and its spectrum before and after smoothing](https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/example-el-centro-1940.png)
 
 ### 4.2. Michoacan, 1985
 
 Recorded in Mexico City.
 
-![Acceleration in Mexico City in 1985, and its spectrum before and after smoothing](demo/example-mexico-city-1985.png)
+![Acceleration in Mexico City in 1985, and its spectrum before and after smoothing](https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/example-mexico-city-1985.png)
 
 ### 4.3. Tohoku-Oki, 2011
 
 Recorded at one of the KiK-net stations.
 
-![Spectrum of the 2011 Tohoku-Oki earthquake before and after smoothing](demo/example-tohoku-2011.png)
+![Spectrum of the 2011 Tohoku-Oki earthquake before and after smoothing](https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/example-tohoku-2011.png)
 
 ### 4.4. Data sources
 

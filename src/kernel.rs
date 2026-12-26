@@ -1,7 +1,7 @@
 //! Validation, the choice between methods, and precomputed plans.
 //!
 //! `method="exact"` sums the published window over every sample.
-//! `method="approx"` keeps samples with `|b log10(f / fc)| <= 3`. When that
+//! `method="truncated"` keeps samples with `|b log10(f / fc)| <= 3`. When that
 //! range contains no sample, that output uses the exact window.
 //!
 //! Each has two implementations with the same results up to rounding: direct
@@ -44,7 +44,7 @@ fn invalid(message: impl Into<String>) -> KernelError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
-    Approx,
+    Truncated,
     Exact,
 }
 
@@ -52,7 +52,7 @@ impl Method {
     /// The spelling the Python API uses.
     pub fn name(self) -> &'static str {
         match self {
-            Method::Approx => "approx",
+            Method::Truncated => "truncated",
             Method::Exact => "exact",
         }
     }
@@ -60,9 +60,9 @@ impl Method {
 
 pub fn parse_method(method: &str) -> Result<Method, KernelError> {
     match method {
-        "approx" => Ok(Method::Approx),
+        "truncated" => Ok(Method::Truncated),
         "exact" => Ok(Method::Exact),
-        _ => Err(invalid("method must be \"exact\" or \"approx\"")),
+        _ => Err(invalid("method must be \"exact\" or \"truncated\"")),
     }
 }
 
@@ -471,7 +471,7 @@ pub fn smooth_signal(
     let mut out = vec![0.0; freq_out.len()];
     match method {
         Method::Exact => problem.smooth_exact(signal, &mut out, cores)?,
-        Method::Approx => problem.smooth_cut(signal, &mut out, cores)?,
+        Method::Truncated => problem.smooth_cut(signal, &mut out, cores)?,
     }
     Ok(out)
 }
@@ -610,7 +610,7 @@ impl Plan {
                     }
                 }
             }
-            Method::Approx => {
+            Method::Truncated => {
                 let mut windows = problem.windows();
                 let stored_time = problem.stored_time(windows.pairs);
                 left.push((take(&mut windows.empty), Method::Exact, false));
@@ -619,7 +619,7 @@ impl Plan {
                         let weights = sliding.weights(&freq_in, &freq_out);
                         let thin = sliding.thin(weights.iter().copied());
                         let thin = thin.into_iter().map(|(c, _, _)| c).collect();
-                        left.push((thin, Method::Approx, true));
+                        left.push((thin, Method::Truncated, true));
                         let kind = Kind::Sliding(Box::new(sliding), inverses(weights));
                         (kind, time * cost::APPLY)
                     }
@@ -796,7 +796,7 @@ mod tests {
         };
         let reach = match method {
             Method::Exact => f64::INFINITY,
-            Method::Approx => 3.0 + 1e-9,
+            Method::Truncated => 3.0 + 1e-9,
         };
         freq_out
             .iter()
@@ -847,7 +847,7 @@ mod tests {
     fn both_methods_match_the_definition() {
         for (name, freq_in, freq_out) in axes() {
             let signal = wave(freq_in.len());
-            for method in [Method::Exact, Method::Approx] {
+            for method in [Method::Exact, Method::Truncated] {
                 for bandwidth in [0.5, 6.0, 40.0, 188.5, 5000.0] {
                     let expected = reference(&freq_in, &freq_out, &signal, bandwidth, method);
                     let label = format!("{name} {method:?} b={bandwidth}");
@@ -912,7 +912,7 @@ mod tests {
         let signals = wave(7 * 700);
         for (name, freq_in, freq_out) in axes() {
             let n = freq_in.len();
-            for method in [Method::Exact, Method::Approx] {
+            for method in [Method::Exact, Method::Truncated] {
                 for bandwidth in [5.0, 40.0, 188.5] {
                     let plan =
                         Plan::new(freq_in[..].into(), freq_out[..].into(), bandwidth, method)

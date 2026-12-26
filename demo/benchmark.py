@@ -12,7 +12,7 @@ of it, on one core. Each time is the best of several runs, except where one run
 takes more than ten seconds. The numba kernels of pykooh and hvsrpy are compiled
 before anything is timed. Every result is compared with fast_konno_ohmachi's.
 
-pykooh's simplified=True cuts the window like method="approx", and
+pykooh's simplified=True cuts the window like method="truncated", and
 simplified=False sums over every frequency like method="exact". Its
 CachedSmoother stores the exact window as a dense matrix, one weight per pair,
 and has no batch method. konnoohmachi and obspy have the exact window only, and
@@ -124,7 +124,7 @@ def exact_window(freq, spec):
 def cut_window(freq, spec, outputs):
     """Times for the cut window at `outputs`."""
     return compare(
-        lambda: ko.smooth(spec, freq, BANDWIDTH, freq_out=outputs, method="approx"),
+        lambda: ko.smooth(spec, freq, BANDWIDTH, freq_out=outputs, method="truncated"),
         {
             "pykooh": lambda: pykooh.smooth(outputs, freq, spec, BANDWIDTH, simplified=True),
             "hvsrpy": lambda: hvsrpy_smooth(freq, spec[None, :], outputs, BANDWIDTH)[0],

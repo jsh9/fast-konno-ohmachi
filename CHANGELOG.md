@@ -19,7 +19,7 @@ This version is a complete rewrite in Rust with a new algorithm, band-limited gr
 
 - `smooth`, which replaces the three functions of 0.1.0. For 15,000 points on one CPU core, it is about 30,000 times faster than `fast_konno_ohmachi`.
 - `freq_out`, to choose the output frequencies.
-- `method="approx"`, which truncates the window like hvsrpy, and like pykooh with `simplified=True`. The default, `method="exact"`, uses the full window.
+- `method="truncated"`, which truncates the window like hvsrpy, and like pykooh with `simplified=True`. The default, `method="exact"`, uses the full window.
 - `PrecomputedWeights`, to smooth many spectra with the same frequencies.
 - Pre-built packages for Linux, macOS, and Windows, on x86-64 and arm64 processors. An installation from source requires Rust.
 - Tests with recorded earthquakes, against reference values from obspy, pykooh, konnoohmachi, hvsrpy, and the published formula.
