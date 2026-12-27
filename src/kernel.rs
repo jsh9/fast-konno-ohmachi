@@ -9,12 +9,14 @@
 //! outputs instead of their product (`grid` for the exact window, `sliding` for
 //! the cut one). The estimates in [`cost`] pick the cheaper.
 
+use std::convert::Infallible;
 use std::mem::take;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use crate::cells::{cell_count, log_ratio, Cells};
-use crate::direct::{dot, Positions, Window};
+use crate::bounds::settle;
+use crate::cells::{cell_count, Cells};
+use crate::direct::{dot, is_long, Positions, Window};
 use crate::grid::Grid;
 use crate::parallel::for_each;
 use crate::simd::{multiversion, Isa, Simd};
@@ -97,23 +99,14 @@ pub enum Cores {
 
 impl Cores {
     pub fn new(n_cores: Option<isize>) -> Result<Self, KernelError> {
-        // Counting the cores reads the process's CPU quota from the file
-        // system, which takes a fifth as long as smoothing a long record. So
-        // remember the count, and only ask again about a larger one.
-        static KNOWN: AtomicUsize = AtomicUsize::new(1);
         match n_cores {
             None => Ok(Cores::All),
             Some(n) if n < 1 => Err(bad_core_count(n, false)),
-            Some(n) if n as usize <= KNOWN.load(Ordering::Relaxed) => Ok(Cores::AtMost(n as usize)),
-            Some(n) => {
-                let available = available_cores();
-                KNOWN.store(available, Ordering::Relaxed);
-                if n as usize <= available {
-                    Ok(Cores::AtMost(n as usize))
-                } else {
-                    Err(bad_core_count(n, true))
-                }
-            }
+            // Everyone has one. Counting the others reads the process's CPU
+            // quota from the file system, which takes a fifth as long as
+            // smoothing a long record.
+            Some(n) if n == 1 || n as usize <= available_cores() => Ok(Cores::AtMost(n as usize)),
+            Some(n) => Err(bad_core_count(n, true)),
         }
     }
 
@@ -192,6 +185,8 @@ mod cost {
     /// A pair of a direct sum over the exact window, and over the cut one.
     pub const DIRECT_EXACT_PAIR: f64 = 1.0;
     pub const DIRECT_CUT_PAIR: f64 = 0.6;
+    /// Either, where every pair takes a logarithm.
+    pub const DIRECT_LONG_PAIR: f64 = 25.0;
     /// The grid: a fixed part, each cell, each cell in use, each value.
     pub const GRID: f64 = 6_000.0;
     pub const GRID_CELL: f64 = 25.0;
@@ -207,40 +202,26 @@ mod cost {
     /// A stored weight, and an output that sums stored weights.
     pub const STORED_WEIGHT: f64 = 0.15;
     pub const STORED_OUTPUT: f64 = 6.0;
-    /// Part of the estimates above that is left once a plan exists.
-    pub const APPLY: f64 = 0.5;
+    /// Part of the grid's and the sliding window's time that is left once a plan
+    /// exists.
+    pub const GRID_APPLY: f64 = 0.65;
+    pub const SLIDING_APPLY: f64 = 0.8;
 }
 
 /// Beyond this many cells the grid would take more than about 200 MB.
 const MOST_CELLS: f64 = 4_194_304.0;
 
-/// A grid with an FFT is trusted down to this sum of weights per sample. An
-/// output with less is far from most samples, and its sum of tiny weights would
-/// show the rounding error of the FFT.
-const LEAST_WEIGHT: f64 = 1e-10;
-/// Every grid is trusted down to this fraction of the envelope `1 / x^4` of the
-/// window at the nearest sample. An output with less only sees samples that lie
-/// near zeros of the window, and the error of a grid is relative to the envelope.
-const LEAST_OF_ENVELOPE: f64 = 1e-3;
+/// Plans store up to this many weights, 64 MiB of them, and beyond that compute
+/// them for every signal.
+const MOST_STORED: f64 = 8_388_608.0;
 
-/// Ways to sum over the full window. Each copes with smaller sums of weights
-/// than the one before, and takes longer.
+/// Ways to sum over the full window. A grid leaves the outputs that it is not
+/// accurate enough for to one of the later routes, which take longer.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Route {
     Fft,
     Grid,
     Pairs,
-}
-
-impl Route {
-    /// The route for outputs that `grid` cannot be trusted with.
-    fn after(grid: &Grid) -> Route {
-        if grid.uses_fft() {
-            Route::Grid
-        } else {
-            Route::Pairs
-        }
-    }
 }
 
 /// One smoothing problem: everything but the signal.
@@ -301,14 +282,24 @@ impl<'a> Problem<'a> {
         self.freq_in.len() as f64 * self.freq_out.len() as f64
     }
 
-    /// Time of direct sums over `pairs` pairs.
-    fn direct_time(&self, pairs: f64, pair: f64) -> f64 {
-        cost::DIRECT_VALUE * self.values() + pair * pairs
+    /// Time of `pairs` pairs of direct sums that take `pair` each.
+    fn pair_time(&self, pairs: f64, pair: f64) -> f64 {
+        let long = is_long(self.freq_in, self.freq_out, self.bandwidth);
+        pairs * if long { cost::DIRECT_LONG_PAIR } else { pair }
     }
 
-    /// Time to apply `pairs` stored weights to one signal.
-    fn stored_time(&self, pairs: f64) -> f64 {
-        cost::STORED_WEIGHT * pairs + cost::STORED_OUTPUT * self.freq_out.len() as f64
+    /// Time of direct sums over `pairs` pairs.
+    fn direct_time(&self, pairs: f64, pair: f64) -> f64 {
+        cost::DIRECT_VALUE * self.values() + self.pair_time(pairs, pair)
+    }
+
+    /// Time to apply a plan of `pairs` pairs to one signal.
+    fn planned_time(&self, pairs: f64, pair: f64) -> f64 {
+        if pairs <= MOST_STORED {
+            cost::STORED_WEIGHT * pairs + cost::STORED_OUTPUT * self.freq_out.len() as f64
+        } else {
+            self.pair_time(pairs, pair)
+        }
     }
 
     fn cells(&self, step: f64, count: f64) -> Cells {
@@ -357,10 +348,13 @@ impl<'a> Problem<'a> {
     }
 
     fn windows(&self) -> Windows {
-        /// Half-width of the cut window in `x`. The excess keeps a sample that
-        /// lands on the cut in exact arithmetic.
-        const REACH: f64 = 3.0 + 1e-9;
-        let (low, high) = windows(self.freq_in, self.freq_out, REACH / self.bandwidth);
+        use std::f64::consts::LN_10;
+        // The excess keeps a sample that lands on the cut in exact arithmetic,
+        // but not in float64: it allows for some fifty rounding errors in the
+        // ratio of two frequencies, and at most 1e-9 in `x`.
+        let excess = f64::min(1e-14, 1e-9 * LN_10 / self.bandwidth);
+        let reach = 3.0 * LN_10 / self.bandwidth + excess;
+        let (low, high) = windows(self.freq_in, self.freq_out, reach);
         Windows {
             pairs: low.iter().zip(&high).map(|(a, b)| b - a).sum::<usize>() as f64,
             empty: (0..low.len()).filter(|&c| low[c] == high[c]).collect(),
@@ -384,33 +378,9 @@ impl<'a> Problem<'a> {
         out: &mut [f64],
         workers: usize,
     ) -> Result<(), KernelError> {
-        // Often a few outputs that see few samples: do not visit the others.
-        let first = outputs.iter().map(|&(_, from, _)| from).min().unwrap_or(0);
-        let end = outputs.iter().map(|&(_, _, to)| to).max().unwrap_or(0);
-        let positions = self.positions((first, end));
-        let mut means = vec![0.0; outputs.len()];
-        let grain = outputs.len().div_ceil(8 * workers).max(1);
-        let tasks = outputs.chunks(grain).zip(means.chunks_mut(grain)).collect();
-        // The first output whose weights sum to zero.
-        let failed = AtomicUsize::new(usize::MAX);
-        for_each(workers, tasks, |(outputs, means)| {
-            for (&(c, from, to), mean) in outputs.iter().zip(means) {
-                let fc = self.freq_out[c];
-                let [total, weight] = positions.sum(window, fc, signal, from, to);
-                if weight <= 0.0 {
-                    failed.fetch_min(c, Ordering::Relaxed);
-                }
-                *mean = total / weight;
-            }
-        });
-        let failed = failed.into_inner();
-        if failed < usize::MAX {
-            return Err(self.zero_window(failed));
-        }
-        for ((c, _, _), mean) in outputs.into_iter().zip(means) {
-            out[c] = mean;
-        }
-        Ok(())
+        Direct::new(self, window, outputs)
+            .smooth(self.freq_out, signal, out, workers)
+            .map_err(|c| self.zero_window(c))
     }
 
     fn zero_window(&self, c: usize) -> KernelError {
@@ -420,65 +390,29 @@ impl<'a> Problem<'a> {
         ))
     }
 
-    /// The sum of weights that the FFT of `grid`, if it has one, asks for.
-    fn floor(&self, grid: &Grid) -> f64 {
-        if grid.uses_fft() {
-            LEAST_WEIGHT * self.freq_in.len() as f64
-        } else {
-            0.0
-        }
-    }
-
-    /// Outputs whose sum of weights is too small for `grid`.
-    fn faint(&self, grid: &Grid, weights: &[f64]) -> Vec<usize> {
-        let floor = self.floor(grid);
-        let enough = floor.max(LEAST_OF_ENVELOPE);
-        // Almost always; without a branch per output, this is a vector loop.
-        if weights.iter().fold(true, |all, &w| all & (w >= enough)) {
-            return Vec::new();
-        }
-        let too_small = |&c: &usize| {
-            let weight = weights[c];
-            weight < floor
-                || weight < LEAST_OF_ENVELOPE
-                    && weight < LEAST_OF_ENVELOPE * self.envelope(self.freq_out[c])
-        };
-        (0..weights.len()).filter(too_small).collect()
-    }
-
-    /// `min(1, 1 / x^4)` at the sample nearest to `fc`.
-    fn envelope(&self, fc: f64) -> f64 {
-        let above = self.freq_in.partition_point(|&f| f < fc);
-        let nearest = self.freq_in[above.saturating_sub(1)..]
-            .iter()
-            .take(2)
-            .map(|&f| log_ratio(f, fc).abs())
-            .fold(f64::INFINITY, f64::min);
-        let x = nearest * self.bandwidth / std::f64::consts::LN_10;
-        x.max(1.0).powi(-4)
-    }
-
+    /// Returns whether [`settle`] would change nothing, like
+    /// [`Problem::smooth_cut`].
     fn smooth_exact(
         &self,
         signal: &[f64],
         out: &mut [f64],
         cores: Cores,
         route: Route,
-    ) -> Result<(), KernelError> {
+    ) -> Result<bool, KernelError> {
         let direct_time = self.direct_time(self.pairs(), cost::DIRECT_EXACT_PAIR);
         let Some((grid, time)) = self.grid(route, direct_time) else {
             let samples = self.freq_in.len();
             let outputs = (0..out.len()).map(|c| (c, 0, samples)).collect();
             let workers = cores.workers(direct_time);
-            return self.direct(Window::Exact, outputs, signal, out, workers);
+            self.direct(Window::Exact, outputs, signal, out, workers)?;
+            return Ok(false);
         };
         let workers = cores.workers(time);
-        let (least, nodes) = grid.smooth(self.freq_in, self.freq_out, signal, out, workers);
-        if least >= self.floor(&grid).max(LEAST_OF_ENVELOPE) {
-            return Ok(());
-        }
-        let faint = self.faint(&grid, &grid.read_weights(&nodes, self.freq_out));
-        self.smooth_some(faint, signal, out, cores, Route::after(&grid))
+        let (doubtful, settled) = grid.smooth(self.freq_in, self.freq_out, signal, out, workers);
+        let settled = settled && doubtful.faint.is_empty() && doubtful.canceled.is_empty();
+        self.smooth_some(doubtful.faint, signal, out, cores, Route::Grid)?;
+        self.smooth_some(doubtful.canceled, signal, out, cores, Route::Pairs)?;
+        Ok(settled)
     }
 
     /// [`Problem::smooth_exact`] at some of the outputs.
@@ -503,13 +437,21 @@ impl<'a> Problem<'a> {
         Ok(())
     }
 
-    fn smooth_cut(&self, signal: &[f64], out: &mut [f64], cores: Cores) -> Result<(), KernelError> {
+    fn smooth_cut(
+        &self,
+        signal: &[f64],
+        out: &mut [f64],
+        cores: Cores,
+    ) -> Result<bool, KernelError> {
         let mut windows = self.windows();
         let direct_time = self.direct_time(windows.pairs, cost::DIRECT_CUT_PAIR);
+        let mut settled = false;
         match self.sliding(&mut windows, direct_time) {
             Some((sliding, time)) => {
                 let workers = cores.workers(time);
-                let thin = sliding.smooth(self.freq_in, self.freq_out, signal, out, workers);
+                let (freq_in, freq_out) = (self.freq_in, self.freq_out);
+                let (thin, others) = sliding.smooth(freq_in, freq_out, signal, out, workers);
+                settled = others && thin.is_empty() && windows.empty.is_empty();
                 if !thin.is_empty() {
                     self.direct(Window::Cut, thin, signal, out, 1)?;
                 }
@@ -523,7 +465,8 @@ impl<'a> Problem<'a> {
                 self.direct(Window::Cut, outputs, signal, out, workers)?;
             }
         }
-        self.smooth_some(windows.empty, signal, out, cores, Route::Fft)
+        self.smooth_some(windows.empty, signal, out, cores, Route::Fft)?;
+        Ok(settled)
     }
 }
 
@@ -545,11 +488,83 @@ pub fn smooth_signal(
         )));
     }
     let mut out = vec![0.0; freq_out.len()];
-    match method {
-        Method::Exact => problem.smooth_exact(signal, &mut out, cores, Route::Fft)?,
-        Method::Truncated => problem.smooth_cut(signal, &mut out, cores)?,
+    let smooth = |signal: &[f64], out: &mut [f64]| match method {
+        Method::Exact => problem.smooth_exact(signal, out, cores, Route::Fft),
+        Method::Truncated => problem.smooth_cut(signal, out, cores),
+    };
+    if !smooth(signal, &mut out)? {
+        settle(problem.isa, signal, &mut out, |signal, out| {
+            smooth(signal, out).map(drop)
+        })?;
     }
     Ok(out)
+}
+
+/// Direct sums at the outputs `(c, from, to)` over the samples `from..to`.
+struct Direct {
+    positions: Positions,
+    window: Window,
+    outputs: Vec<(usize, usize, usize)>,
+}
+
+impl Direct {
+    fn new(problem: &Problem<'_>, window: Window, outputs: Vec<(usize, usize, usize)>) -> Self {
+        // Often a few outputs that see few samples: do not visit the others.
+        let first = outputs.iter().map(|&(_, from, _)| from).min().unwrap_or(0);
+        let end = outputs.iter().map(|&(_, _, to)| to).max().unwrap_or(0);
+        Direct {
+            positions: problem.positions((first, end)),
+            window,
+            outputs,
+        }
+    }
+
+    /// The first output whose weights sum to zero, if any.
+    fn zero_window(&self, freq_in: &[f64], freq_out: &[f64]) -> Option<usize> {
+        let is_zero = |&&(c, from, to): &&(usize, usize, usize)| {
+            let fc = freq_out[c];
+            // The weights do not depend on the signal, so any will do.
+            let weigh = |from, to| self.positions.sum(self.window, fc, freq_in, from, to)[1];
+            // Almost always the two nearest samples settle it.
+            let above = freq_in.partition_point(|&f| f < fc).clamp(from, to);
+            let near = (above.max(from + 1) - 1, to.min(above + 1));
+            weigh(near.0, near.1) <= 0.0 && weigh(from, to) <= 0.0
+        };
+        self.outputs.iter().find(is_zero).map(|&(c, _, _)| c)
+    }
+
+    /// Weighted means of `signal`, into `out` at the outputs this holds. Fails
+    /// with the first one whose weights sum to zero.
+    fn smooth(
+        &self,
+        freq_out: &[f64],
+        signal: &[f64],
+        out: &mut [f64],
+        workers: usize,
+    ) -> Result<(), usize> {
+        let mut means = vec![0.0; self.outputs.len()];
+        let grain = self.outputs.len().div_ceil(8 * workers).max(1);
+        let pieces = self.outputs.chunks(grain).zip(means.chunks_mut(grain));
+        let failed = AtomicUsize::new(usize::MAX);
+        for_each(workers, pieces.collect(), |(outputs, means)| {
+            for (&(c, from, to), mean) in outputs.iter().zip(means) {
+                let fc = freq_out[c];
+                let [total, weight] = self.positions.sum(self.window, fc, signal, from, to);
+                if weight <= 0.0 {
+                    failed.fetch_min(c, Ordering::Relaxed);
+                }
+                *mean = total / weight;
+            }
+        });
+        let failed = failed.into_inner();
+        if failed < usize::MAX {
+            return Err(failed);
+        }
+        for (&(c, _, _), mean) in self.outputs.iter().zip(means) {
+            out[c] = mean;
+        }
+        Ok(())
+    }
 }
 
 /// Stored, normalized weights: output `c` is the dot product of
@@ -612,6 +627,8 @@ impl Rows {
 enum Kind {
     /// Small problems: the weights themselves.
     Stored(Rows),
+    /// Large ones that no fast method can do: direct sums for every signal.
+    Direct(Direct),
     /// The exact window, with one over the sum of weights at every output.
     Grid(Box<Grid>, Vec<f64>),
     /// The cut window, likewise.
@@ -632,6 +649,29 @@ pub struct Plan {
     isa: Isa,
 }
 
+impl Kind {
+    /// Sums over the samples `range(c)` of every output `c`, `pairs` in total.
+    fn of_pairs(
+        problem: &Problem<'_>,
+        window: Window,
+        pairs: f64,
+        range: impl Fn(usize) -> (usize, usize),
+    ) -> Result<Self, KernelError> {
+        if pairs <= MOST_STORED {
+            return Ok(Kind::Stored(Rows::new(problem, window, range)?));
+        }
+        let outputs = (0..problem.freq_out.len())
+            .map(|c| (c, range(c).0, range(c).1))
+            .filter(|(_, from, to)| from < to)
+            .collect();
+        let direct = Direct::new(problem, window, outputs);
+        match direct.zero_window(problem.freq_in, problem.freq_out) {
+            Some(c) => Err(problem.zero_window(c)),
+            None => Ok(Kind::Direct(direct)),
+        }
+    }
+}
+
 /// `1 / weight` for every output.
 fn inverses(weights: Vec<f64>) -> Vec<f64> {
     weights.into_iter().map(|weight| 1.0 / weight).collect()
@@ -649,8 +689,8 @@ impl Plan {
         Plan::build(freq_in, freq_out, bandwidth, method, Route::Fft)
     }
 
-    /// `route` is the first to consider. [`Route::Pairs`] stores the weights,
-    /// whatever that costs.
+    /// `route` is the first to consider. [`Route::Pairs`] rules the fast methods
+    /// out.
     fn build(
         freq_in: Arc<[f64]>,
         freq_out: Arc<[f64]>,
@@ -661,52 +701,50 @@ impl Plan {
         let problem = Problem::new(&freq_in, &freq_out, bandwidth);
         // Outputs left to another plan: which, by what method and route.
         let mut left: Vec<(Vec<usize>, Method, Route)> = Vec::new();
-        // No estimate is below zero, so this rival rules the fast methods out.
-        let rival = |stored_time: f64| {
+        // No estimate is below zero, so that rival is faster than anything.
+        let rival = |pair_time: f64, part: f64| {
             if route == Route::Pairs {
                 0.0
             } else {
-                stored_time / cost::APPLY
+                pair_time / part
             }
         };
         let (kind, time) = match method {
             Method::Exact => {
-                let stored_time = problem.stored_time(problem.pairs());
-                match problem.grid(route, rival(stored_time)) {
+                let pairs = problem.pairs();
+                let pair_time = problem.planned_time(pairs, cost::DIRECT_EXACT_PAIR);
+                match problem.grid(route, rival(pair_time, cost::GRID_APPLY)) {
                     Some((grid, time)) => {
-                        let weights = grid.weights(&freq_in, &freq_out);
-                        left.push((
-                            problem.faint(&grid, &weights),
-                            Method::Exact,
-                            Route::after(&grid),
-                        ));
+                        let (weights, doubtful) = grid.weights(&freq_in, &freq_out);
+                        left.push((doubtful.faint, Method::Exact, Route::Grid));
+                        left.push((doubtful.canceled, Method::Exact, Route::Pairs));
                         let kind = Kind::Grid(Box::new(grid), inverses(weights));
-                        (kind, time * cost::APPLY)
+                        (kind, time * cost::GRID_APPLY)
                     }
                     None => {
                         let all = (0, freq_in.len());
-                        let rows = Rows::new(&problem, Window::Exact, |_| all)?;
-                        (Kind::Stored(rows), stored_time)
+                        let kind = Kind::of_pairs(&problem, Window::Exact, pairs, |_| all)?;
+                        (kind, pair_time)
                     }
                 }
             }
             Method::Truncated => {
                 let mut windows = problem.windows();
-                let stored_time = problem.stored_time(windows.pairs);
+                let pair_time = problem.planned_time(windows.pairs, cost::DIRECT_CUT_PAIR);
                 left.push((take(&mut windows.empty), Method::Exact, Route::Fft));
-                match problem.sliding(&mut windows, rival(stored_time)) {
+                match problem.sliding(&mut windows, rival(pair_time, cost::SLIDING_APPLY)) {
                     Some((sliding, time)) => {
                         let weights = sliding.weights(&freq_in, &freq_out);
                         let thin = sliding.thin(weights.iter().copied());
                         let thin = thin.into_iter().map(|(c, _, _)| c).collect();
                         left.push((thin, Method::Truncated, Route::Pairs));
                         let kind = Kind::Sliding(Box::new(sliding), inverses(weights));
-                        (kind, time * cost::APPLY)
+                        (kind, time * cost::SLIDING_APPLY)
                     }
                     None => {
                         let range = |c: usize| (windows.low[c], windows.high[c]);
-                        let rows = Rows::new(&problem, Window::Cut, range)?;
-                        (Kind::Stored(rows), stored_time)
+                        let kind = Kind::of_pairs(&problem, Window::Cut, windows.pairs, range)?;
+                        (kind, pair_time)
                     }
                 }
             }
@@ -784,6 +822,25 @@ impl Plan {
     /// `out` gets one row of outputs for every row of samples in `signals`.
     fn apply_rows(&self, signals: &[f64], out: &mut [f64], workers: usize) {
         let (n_in, n_out) = (self.freq_in.len(), self.freq_out.len());
+        // Up to four rows share work. More would only take memory.
+        let fours = signals.chunks(4 * n_in).zip(out.chunks_mut(4 * n_out));
+        for (signals, out) in fours {
+            let settled = self.apply_few(signals, out, workers);
+            let rows = signals.chunks(n_in).zip(out.chunks_mut(n_out));
+            for ((signal, out), _) in rows.zip(settled).filter(|(_, settled)| !settled) {
+                let Ok(()) = settle(self.isa, signal, out, |signal, out| {
+                    self.apply_few(signal, out, workers);
+                    Ok::<_, Infallible>(())
+                });
+            }
+        }
+    }
+
+    /// [`Plan::apply_rows`] for up to four rows. Returns for each whether
+    /// [`settle`] would change nothing.
+    fn apply_few(&self, signals: &[f64], out: &mut [f64], workers: usize) -> [bool; 4] {
+        let (n_in, n_out) = (self.freq_in.len(), self.freq_out.len());
+        let mut settled = [false; 4];
         let (freq_in, freq_out) = (&self.freq_in[..], &self.freq_out[..]);
         let row = |r: usize| &signals[r * n_in..(r + 1) * n_in];
         match &self.kind {
@@ -792,41 +849,50 @@ impl Plan {
                     rows.apply(self.isa, row(r), out);
                 }
             }
+            Kind::Direct(direct) => {
+                for (r, out) in out.chunks_mut(n_out).enumerate() {
+                    direct
+                        .smooth(freq_out, row(r), out, workers)
+                        .expect("checked when the plan was built");
+                }
+            }
             Kind::Grid(grid, factor) => {
                 for (pair, out) in out.chunks_mut(2 * n_out).enumerate() {
                     let r = 2 * pair;
                     if out.len() == 2 * n_out {
                         let (a, b) = out.split_at_mut(n_out);
-                        grid.apply_pair(freq_in, freq_out, factor, [row(r), row(r + 1)], [a, b]);
+                        let signals = [row(r), row(r + 1)];
+                        let pair = grid.apply_pair(freq_in, freq_out, factor, signals, [a, b]);
+                        settled[r..r + 2].copy_from_slice(&pair);
                     } else {
-                        grid.apply(freq_in, freq_out, factor, row(r), out, workers);
+                        settled[r] = grid.apply(freq_in, freq_out, factor, row(r), out, workers);
                     }
                 }
             }
             Kind::Sliding(sliding, factor) => {
-                for (four, out) in out.chunks_mut(4 * n_out).enumerate() {
-                    let r = 4 * four;
-                    let mut rows = out.chunks_mut(n_out);
-                    if let [Some(a), Some(b), Some(c), Some(d)] = [(); 4].map(|_| rows.next()) {
-                        let signals = [row(r), row(r + 1), row(r + 2), row(r + 3)];
-                        sliding.apply_four(freq_in, freq_out, factor, signals, [a, b, c, d]);
-                    } else {
-                        for (k, out) in out.chunks_mut(n_out).enumerate() {
-                            sliding.apply(freq_in, freq_out, factor, row(r + k), out, workers);
-                        }
+                let mut rows = out.chunks_mut(n_out);
+                if let [Some(a), Some(b), Some(c), Some(d)] = [(); 4].map(|_| rows.next()) {
+                    let signals = [row(0), row(1), row(2), row(3)];
+                    let out = [a, b, c, d];
+                    settled = sliding.apply_four(freq_in, freq_out, factor, signals, out);
+                } else {
+                    for (r, out) in out.chunks_mut(n_out).enumerate() {
+                        settled[r] = sliding.apply(freq_in, freq_out, factor, row(r), out, workers);
                     }
                 }
             }
         }
         for (outputs, plan) in &self.patches {
+            settled = [false; 4];
             let mut rest = vec![0.0; out.len() / n_out * outputs.len()];
-            plan.apply_rows(signals, &mut rest, workers);
+            plan.apply_few(signals, &mut rest, workers);
             for (out, rest) in out.chunks_mut(n_out).zip(rest.chunks(outputs.len())) {
                 for (&c, value) in outputs.iter().zip(rest) {
                     out[c] = *value;
                 }
             }
         }
+        settled
     }
 }
 
@@ -877,7 +943,7 @@ mod tests {
         };
         let reach = match method {
             Method::Exact => f64::INFINITY,
-            Method::Truncated => 3.0 + 1e-9,
+            Method::Truncated => 3.0 + 1e-12,
         };
         freq_out
             .iter()
@@ -978,9 +1044,9 @@ mod tests {
                     for route in [Route::Fft, Route::Grid] {
                         let (grid, _) = problem.grid(route, f64::INFINITY).unwrap();
                         let mut fast = vec![0.0; freq_out.len()];
-                        grid.smooth(&freq_in, &freq_out, &signal, &mut fast, 1);
-                        let faint = problem.faint(&grid, &grid.weights(&freq_in, &freq_out));
-                        for c in (0..freq_out.len()).filter(|c| !faint.contains(c)) {
+                        let (doubtful, _) = grid.smooth(&freq_in, &freq_out, &signal, &mut fast, 1);
+                        let left = [doubtful.faint, doubtful.canceled].concat();
+                        for c in (0..freq_out.len()).filter(|c| !left.contains(c)) {
                             let error = (fast[c] / direct[c] - 1.0).abs();
                             let label = format!("{name} {isa:?} {route:?} b={bandwidth} {c}");
                             assert!(error < 1e-10, "{label}: {error:e}");
@@ -989,6 +1055,144 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Samples of a logarithmic axis that lie on the cut are inside the window,
+    /// however their frequencies were rounded.
+    #[test]
+    fn samples_on_the_cut_are_inside() {
+        for (per_decade, bandwidth, steps) in [(400, 40.0, 30), (200, 20.0, 30), (1000, 188.5, 15)]
+        {
+            let freq: Vec<f64> = (-3 * per_decade..3 * per_decade)
+                .map(|i| 10f64.powf(f64::from(i) / f64::from(per_decade)))
+                .collect();
+            let windows = Problem::new(&freq, &freq, bandwidth).windows();
+            for c in 0..freq.len() {
+                assert_eq!(windows.low[c], c.saturating_sub(steps), "{bandwidth} {c}");
+                assert_eq!(windows.high[c], freq.len().min(c + steps + 1));
+            }
+        }
+        // The next sample beyond is outside, however close.
+        for (excess, inside) in [(0.0, 1), (4e-15, 1), (3e-14, 0), (1e-12, 0), (1e-11, 0)] {
+            for fc in [1.0, 0.037, 911.0] {
+                let ratio = 10f64.powf(3.0 / 40.0) * (1.0 + excess);
+                for sample in [fc * ratio, fc / ratio] {
+                    let windows = Problem::new(&[sample], &[fc], 40.0).windows();
+                    assert_eq!(windows.pairs, f64::from(inside), "{excess} {fc} {sample}");
+                }
+            }
+        }
+        // Frequencies with few digits: products with them round to the next one.
+        let small = [10.0, 11.0, 12.0].map(|f| f * 5e-324);
+        let windows = Problem::new(&small, &small, 40.0).windows();
+        assert_eq!(windows.low, [0, 0, 1]);
+        assert_eq!(windows.high, [2, 3, 3]);
+    }
+
+    /// Outputs between the lowest samples of a linear axis see most samples from
+    /// afar, but a grid with an FFT is accurate enough for them.
+    #[test]
+    fn ordinary_outputs_need_no_second_look() {
+        let freq: Vec<f64> = (1..=15_000).map(|i| f64::from(i) / 300.0).collect();
+        let signal = wave(freq.len());
+        for outputs in [418, 4177] {
+            let step = 15_000f64.ln() / f64::from(outputs - 1);
+            let freq_out: Vec<f64> = (0..outputs)
+                .map(|i| freq[0] * (f64::from(i) * step).exp())
+                .collect();
+            for bandwidth in [20.0, 40.0, 100.0, 188.5] {
+                let problem = Problem::new(&freq, &freq_out, bandwidth);
+                let (grid, _) = problem.grid(Route::Fft, f64::INFINITY).unwrap();
+                assert!(grid.uses_fft());
+                let mut out = vec![0.0; freq_out.len()];
+                let (doubtful, settled) = grid.smooth(&freq, &freq_out, &signal, &mut out, 1);
+                assert!(settled && doubtful.canceled.is_empty(), "{bandwidth}");
+                assert!(
+                    bandwidth > 188.0 || doubtful.faint.is_empty(),
+                    "{bandwidth}"
+                );
+            }
+        }
+    }
+
+    /// Outputs that see many samples near a zero of the window, or from far away.
+    #[test]
+    fn outputs_with_tiny_weights_match_the_definition() {
+        let band: Vec<f64> = (0..20_000)
+            .map(|i| 3.0 * (1.0 + 5e-9 * f64::from(i)))
+            .collect();
+        let zeros = |bandwidth: f64| -> Vec<f64> {
+            (-40..=40)
+                .map(|i| {
+                    3.0 * 10f64.powf((3.0 * std::f64::consts::PI + f64::from(i) * 1e-2) / bandwidth)
+                })
+                .collect()
+        };
+        let wide: Vec<f64> = (0..3000).map(|i| 1.0 + f64::from(i) * 3e-3).collect();
+        let far: Vec<f64> = (0..3000).map(|i| 300.0 * 1.001f64.powi(i)).collect();
+        let cases = [
+            (&band, zeros(40.0), 40.0),
+            (&band, zeros(188.5), 188.5),
+            (&wide, far, 1000.0),
+        ];
+        for (freq_in, freq_out, bandwidth) in cases {
+            let signal = wave(freq_in.len());
+            let expected = reference(freq_in, &freq_out, &signal, bandwidth, Method::Exact);
+            let cores = Cores::AtMost(1);
+            let method = Method::Exact;
+            let found =
+                smooth_signal(freq_in, &freq_out, &signal, bandwidth, method, cores).unwrap();
+            assert_close(&found, &expected, 3e-10, "smooth");
+            let plan =
+                Plan::new(freq_in[..].into(), freq_out[..].into(), bandwidth, method).unwrap();
+            assert_close(
+                &plan.apply(&signal, cores).unwrap(),
+                &expected,
+                3e-10,
+                "plan",
+            );
+        }
+    }
+
+    /// More weights than a plan may store, and no fast method for them.
+    #[test]
+    fn plans_too_large_to_store_sum_for_every_signal() {
+        let samples = 100_000;
+        let wide: Vec<f64> = (0..samples).map(|i| 0.01 + f64::from(i) * 1e-3).collect();
+        let band: Vec<f64> = (0..samples).map(|i| 1.0 + f64::from(i) * 1e-9).collect();
+        let at_zero = 10f64.powf(std::f64::consts::PI / 40.0);
+        let signal = wave(wide.len());
+        for (freq_in, factor, bandwidth) in [(&wide, 1.0, 1e6), (&band, at_zero, 40.0)] {
+            let freq_out: Vec<f64> = freq_in.iter().step_by(900).map(|f| f * factor).collect();
+            let plan = Plan::new(
+                freq_in[..].into(),
+                freq_out[..].into(),
+                bandwidth,
+                Method::Exact,
+            )
+            .unwrap();
+            let kinds = [&plan.kind]
+                .into_iter()
+                .chain(plan.patches.iter().map(|p| &p.1.kind));
+            assert!(kinds
+                .into_iter()
+                .any(|kind| matches!(kind, Kind::Direct(_))));
+            let smooth = |cores| {
+                let cores = Cores::AtMost(cores);
+                smooth_signal(freq_in, &freq_out, &signal, bandwidth, Method::Exact, cores)
+            };
+            let one = plan.apply(&signal, Cores::AtMost(1)).unwrap();
+            assert_close(&one, &smooth(1).unwrap(), 1e-11, "plan");
+            assert_eq!(one, plan.apply(&signal, Cores::AtMost(3)).unwrap());
+            let rows = [&signal[..], &signal[..]].concat();
+            let many = plan
+                .apply_many(&rows, 2, signal.len(), Cores::AtMost(2))
+                .unwrap();
+            assert_eq!(many, [&one[..], &one[..]].concat());
+        }
+        let far: Vec<f64> = (0..100).map(|i| 1e300 * (1.0 + f64::from(i))).collect();
+        let plan = Plan::new(band[..].into(), far[..].into(), 1e82, Method::Exact);
+        assert!(matches!(plan, Err(KernelError::Invalid(m)) if m.contains("summed to zero")));
     }
 
     #[test]

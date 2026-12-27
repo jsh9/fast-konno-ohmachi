@@ -33,6 +33,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::bounds::are_moderate;
 use crate::cells::{Axis, Cells, Run};
 use crate::far::FarField;
 use crate::parallel::{for_each, split_lengths};
@@ -91,6 +92,8 @@ struct Stencil {
     by_power: [[f64; STENCIL]; MOMENTS],
     /// `by_node[m][p]`: the same, padded with zeros.
     by_node: [[f64; STENCIL]; STENCIL],
+    /// Largest value of each spreading function in the cell.
+    peaks: [f64; STENCIL],
 }
 
 impl Stencil {
@@ -109,8 +112,43 @@ impl Stencil {
                 by_node[m][p] = c;
             }
         }
-        Stencil { by_power, by_node }
+        // Each function falls off from its node, so it peaks at an edge.
+        let peaks = core::array::from_fn(|m| {
+            let row = &SPREAD[m.min(STENCIL - 1 - m)];
+            let (even, odd) = (row.iter().step_by(2), row.iter().skip(1).step_by(2));
+            even.sum::<f64>().abs() + odd.sum::<f64>().abs()
+        });
+        Stencil {
+            by_power,
+            by_node,
+            peaks,
+        }
     }
+
+    /// What the sum of weights at an output in `cell` would be if no term of it
+    /// canceled another, at most. The rounding error is relative to this.
+    fn terms(&self, nodes: &[f64], cell: usize) -> f64 {
+        let nodes = &nodes[cell..cell + STENCIL];
+        self.peaks.iter().zip(nodes).map(|(p, t)| p * t.abs()).sum()
+    }
+}
+
+/// A grid with an FFT is trusted down to this sum of weights per sample. An
+/// output with less is far from most samples, and its sum of tiny weights would
+/// show the rounding error of the FFT.
+const LEAST_WEIGHT: f64 = 1e-10;
+/// Every grid is trusted down to this fraction of [`Stencil::terms`]. An output
+/// with less sees nearly all samples near zeros of the window. The relative error
+/// is about 5e-14 divided by the fraction, so this keeps it near 1e-10.
+const LEAST_OF_TERMS: f64 = 2.5e-4;
+
+/// Outputs that a grid is not accurate enough for.
+#[derive(Default)]
+pub struct Doubtful {
+    /// Too far away for an FFT: a grid without one may do.
+    pub faint: Vec<usize>,
+    /// Near zeros of the window: no grid will do.
+    pub canceled: Vec<usize>,
 }
 
 /// Samples per task when scattering or gathering on several threads.
@@ -190,8 +228,8 @@ impl Grid {
         self.far.is_some()
     }
 
-    /// Weighted mean of `signal` at every output, into `out`. Returns the
-    /// smallest sum of weights, and the nodes that [`Grid::read_weights`] takes.
+    /// Weighted mean of `signal` at every output, into `out`. Also returns
+    /// whether [`crate::bounds::settle`] would change nothing.
     pub fn smooth(
         &self,
         freq_in: &[f64],
@@ -199,15 +237,53 @@ impl Grid {
         signal: &[f64],
         out: &mut [f64],
         workers: usize,
-    ) -> (f64, Vec<f64>) {
+    ) -> (Doubtful, bool) {
         let [total, weight] = self.nodes(scatter_weighted, freq_in, [signal], workers);
-        let least = Mutex::new(f64::INFINITY);
+        let floor = self.floor(freq_in.len());
+        let found = Mutex::new((Vec::new(), f64::INFINITY));
         self.gather(freq_out, out, workers, |axis, piece| {
-            let found = gather_ratio(self.isa, axis, &self.stencil, [&total, &weight], piece);
-            let mut least = least.lock().expect("smallest weight");
-            *least = least.min(found);
+            let nodes = [&total[..], &weight[..]];
+            let (runs, least) = gather_ratio(self.isa, axis, &self.stencil, nodes, floor, piece);
+            let mut found = found.lock().expect("suspect runs");
+            found.0.extend(runs);
+            found.1 = found.1.min(least);
         });
-        (least.into_inner().expect("smallest weight"), weight)
+        let (mut suspects, least) = found.into_inner().expect("suspect runs");
+        suspects.sort_unstable_by_key(|run| run.start);
+        let axis = self.cells.output(freq_out);
+        let mut doubtful = Doubtful::default();
+        for run in suspects {
+            let sums = plain_polynomial(&self.stencil, axis, &run, &weight);
+            self.judge(&run, &weight, floor, &sums, &mut doubtful);
+        }
+        (doubtful, least >= 0.0 && are_moderate(&total))
+    }
+
+    /// The least sum of weights that an FFT copes with.
+    fn floor(&self, samples: usize) -> f64 {
+        if self.uses_fft() {
+            LEAST_WEIGHT * samples as f64
+        } else {
+            0.0
+        }
+    }
+
+    /// Sorts out the outputs of `run`, whose sums of weights are `sums`.
+    fn judge(&self, run: &Run, nodes: &[f64], floor: f64, sums: &[f64], doubtful: &mut Doubtful) {
+        let least = LEAST_OF_TERMS * self.stencil.terms(nodes, run.cell);
+        if sums
+            .iter()
+            .fold(true, |all, &w| all & (w >= least.max(floor)))
+        {
+            return;
+        }
+        for (c, &weight) in (run.start..run.end).zip(sums) {
+            if weight < floor {
+                doubtful.faint.push(c);
+            } else if weight < least {
+                doubtful.canceled.push(c);
+            }
+        }
     }
 
     /// Calls `read` for pieces of the output axis with their part of `out`.
@@ -232,28 +308,24 @@ impl Grid {
     }
 
     /// The sum of weights at every output.
-    pub fn weights(&self, freq_in: &[f64], freq_out: &[f64]) -> Vec<f64> {
+    pub fn weights(&self, freq_in: &[f64], freq_out: &[f64]) -> (Vec<f64>, Doubtful) {
         let [weight] = self.nodes(scatter_ones, freq_in, [], 1);
-        self.read_weights(&weight, freq_out)
-    }
-
-    /// The sum of weights at every output, from the nodes that hold them.
-    pub fn read_weights(&self, weight: &[f64], freq_out: &[f64]) -> Vec<f64> {
         let mut sums = vec![0.0; freq_out.len()];
         let ones = vec![1.0; freq_out.len()];
         let output = self.cells.output(freq_out);
-        gather_scaled_1(
-            self.isa,
-            output,
-            &self.stencil,
-            [weight],
-            &ones,
-            [&mut sums],
-        );
-        sums
+        let stencil = &self.stencil;
+        gather_scaled_1(self.isa, output, stencil, [&weight], &ones, [&mut sums]);
+        let floor = self.floor(freq_in.len());
+        let mut doubtful = Doubtful::default();
+        for run in output.runs {
+            let sums = &sums[run.start..run.end];
+            self.judge(run, &weight, floor, sums, &mut doubtful);
+        }
+        (sums, doubtful)
     }
 
-    /// Window sums of one signal times `factor`, one factor per output.
+    /// Window sums of one signal times `factor`, one factor per output. Returns
+    /// whether [`crate::bounds::settle`] would change nothing.
     pub fn apply(
         &self,
         freq_in: &[f64],
@@ -262,11 +334,16 @@ impl Grid {
         signal: &[f64],
         out: &mut [f64],
         workers: usize,
-    ) {
+    ) -> bool {
         let [total] = self.nodes(scatter_1, freq_in, [signal], workers);
+        let found = Mutex::new(f64::INFINITY);
         self.gather(freq_out, out, workers, |axis, piece| {
-            gather_scaled_1(self.isa, axis, &self.stencil, [&total], factor, [piece]);
+            let nodes = [&total[..]];
+            let [least] = gather_scaled_1(self.isa, axis, &self.stencil, nodes, factor, [piece]);
+            let mut found = found.lock().expect("smallest output");
+            *found = found.min(least);
         });
+        found.into_inner().expect("smallest output") >= 0.0 && are_moderate(&total)
     }
 
     /// [`Grid::apply`] on two signals at once, with the same results.
@@ -277,10 +354,14 @@ impl Grid {
         factor: &[f64],
         signals: [&[f64]; 2],
         out: [&mut [f64]; 2],
-    ) {
+    ) -> [bool; 2] {
         let [a, b] = self.nodes(scatter_2, freq_in, signals, 1);
         let output = self.cells.output(freq_out);
-        gather_scaled_2(self.isa, output, &self.stencil, [&a, &b], factor, out);
+        let least = gather_scaled_2(self.isa, output, &self.stencil, [&a, &b], factor, out);
+        [
+            least[0] >= 0.0 && are_moderate(&a),
+            least[1] >= 0.0 && are_moderate(&b),
+        ]
     }
 
     /// Scatters and convolves: the grids the outputs read from.
@@ -357,14 +438,14 @@ multiversion! {
         kernel: &[f64], reach: usize, source: &[f64], target: &mut [f64], rows: (usize, usize)
     );
     fn gather_ratio = gather_ratio_body(
-        axis: Axis<'_>, stencil: &Stencil, grids: [&[f64]; 2], out: &mut [f64]
-    ) -> f64;
+        axis: Axis<'_>, stencil: &Stencil, grids: [&[f64]; 2], floor: f64, out: &mut [f64]
+    ) -> (Vec<Run>, f64);
     fn gather_scaled_1 = gather_scaled_body::<1>(
         axis: Axis<'_>, stencil: &Stencil, grids: [&[f64]; 1], factor: &[f64], out: [&mut [f64]; 1]
-    );
+    ) -> [f64; 1];
     fn gather_scaled_2 = gather_scaled_body::<2>(
         axis: Axis<'_>, stencil: &Stencil, grids: [&[f64]; 2], factor: &[f64], out: [&mut [f64]; 2]
-    );
+    ) -> [f64; 2];
 }
 
 /// Adds the samples of `axis` to one grid per signal, and with `R = Q + 1` the
@@ -607,15 +688,46 @@ fn is_short<S: Simd>(run: &Run) -> bool {
     run.end - run.start <= S::N / 4
 }
 
+/// The polynomial of [`local_polynomial`] at every output of `run`.
+fn plain_polynomial(stencil: &Stencil, axis: Axis<'_>, run: &Run, nodes: &[f64]) -> Vec<f64> {
+    let nodes = &nodes[run.cell..run.cell + STENCIL];
+    let coefficients = stencil
+        .by_power
+        .map(|row| row.iter().zip(nodes).map(|(c, t)| c * t).sum::<f64>());
+    axis.check(usize::MAX, usize::MAX);
+    // SAFETY: `axis` was checked, and `run` is one of its runs.
+    let (middle, scale) = unsafe { axis.frame(run) };
+    let value = |x: &f64| {
+        let v = (x - middle) * scale;
+        coefficients.iter().rev().fold(0.0, |acc, c| acc * v + c)
+    };
+    axis.x[run.start..run.end].iter().map(value).collect()
+}
+
+/// [`Stencil::terms`] in vectors.
+#[inline(always)]
+unsafe fn terms<S: Simd>(stencil: &Stencil, nodes: *const f64) -> f64 {
+    let mut sum = S::zero();
+    for k in 0..STENCIL / S::N {
+        let node = S::load(nodes.add(k * S::N));
+        let negative = S::min(node, S::sub(S::zero(), node));
+        let peaks = S::load(stencil.peaks.as_ptr().add(k * S::N));
+        sum = S::neg_mul_add(peaks, negative, sum);
+    }
+    S::sum(sum)
+}
+
 /// `out[j - start] = total / weight` at every output `j` of `axis`, which
-/// starts at `start`. Returns the smallest weight.
+/// starts at `start`. Returns the runs with a weight below `floor` or below
+/// [`LEAST_OF_TERMS`], and the smallest output.
 #[inline(always)]
 unsafe fn gather_ratio_body<S: Simd>(
     axis: Axis<'_>,
     stencil: &Stencil,
     grids: [&[f64]; 2],
+    floor: f64,
     out: &mut [f64],
-) -> f64 {
+) -> (Vec<Run>, f64) {
     let start = axis.runs[0].start;
     axis.check(
         start + out.len(),
@@ -623,20 +735,28 @@ unsafe fn gather_ratio_body<S: Simd>(
     );
     let x = axis.x.as_ptr();
     let out = out.as_mut_ptr().wrapping_sub(start);
-    let mut least = S::splat(f64::INFINITY);
+    let mut suspects = Vec::new();
+    let mut lowest = S::splat(f64::INFINITY);
     for run in axis.runs {
         let (middle, scale) = axis.frame(run);
         let nodes = [
             grids[0].as_ptr().add(run.cell),
             grids[1].as_ptr().add(run.cell),
         ];
+        let mut least = S::splat(f64::INFINITY);
+        let enough = S::splat(floor.max(LEAST_OF_TERMS * terms::<S>(stencil, nodes[1])));
         if is_short::<S>(run) {
             for j in run.start..run.end {
                 let v = S::splat((*x.add(j) - middle) * scale);
                 let weights = stencil_weights::<S>(stencil, v);
                 let weight = weigh::<S>(&weights, nodes[1]);
                 least = S::min(least, S::splat(weight));
-                *out.wrapping_add(j) = weigh::<S>(&weights, nodes[0]) / weight;
+                let mean = weigh::<S>(&weights, nodes[0]) / weight;
+                lowest = S::min(S::splat(mean), lowest);
+                *out.wrapping_add(j) = mean;
+            }
+            if S::any_below(least, enough) {
+                suspects.push(*run);
             }
             continue;
         }
@@ -650,8 +770,9 @@ unsafe fn gather_ratio_body<S: Simd>(
             let v2 = S::mul(v, v);
             let weight = polynomial::<S>(&weights, v, v2);
             least = S::min(least, weight);
-            let total = polynomial::<S>(&totals, v, v2);
-            S::store(out.wrapping_add(j), S::div(total, weight));
+            let mean = S::div(polynomial::<S>(&totals, v, v2), weight);
+            lowest = S::min(mean, lowest);
+            S::store(out.wrapping_add(j), mean);
             j += S::N;
         }
         let left = run.end - j;
@@ -660,19 +781,28 @@ unsafe fn gather_ratio_body<S: Simd>(
             let v2 = S::mul(v, v);
             let weight = polynomial::<S>(&weights, v, v2);
             // Unused lanes hold no output, so they must not count as smallest.
-            let used = S::where_zero(S::ones_first(left), S::splat(f64::INFINITY), weight);
-            least = S::min(least, used);
-            let total = polynomial::<S>(&totals, v, v2);
-            S::store_first(out.wrapping_add(j), S::div(total, weight), left);
+            let (used, unused) = (S::ones_first(left), S::splat(f64::INFINITY));
+            least = S::min(least, S::where_zero(used, unused, weight));
+            let mean = S::div(polynomial::<S>(&totals, v, v2), weight);
+            lowest = S::min(S::where_zero(used, unused, mean), lowest);
+            S::store_first(out.wrapping_add(j), mean, left);
+        }
+        if S::any_below(least, enough) {
+            suspects.push(*run);
         }
     }
+    (suspects, smallest::<S>(lowest))
+}
+
+#[inline(always)]
+unsafe fn smallest<S: Simd>(v: S::V) -> f64 {
     let mut lanes = [f64::INFINITY; 8];
-    S::store(lanes.as_mut_ptr(), least);
+    S::store(lanes.as_mut_ptr(), v);
     lanes.iter().fold(f64::INFINITY, |a, &b| a.min(b))
 }
 
 /// `out[r][j - start] = total * factor[j]` for the total each grid holds at every
-/// output `j` of `axis`, which starts at `start`.
+/// output `j` of `axis`, which starts at `start`. Returns the smallest of each.
 #[inline(always)]
 unsafe fn gather_scaled_body<S: Simd, const R: usize>(
     axis: Axis<'_>,
@@ -680,7 +810,7 @@ unsafe fn gather_scaled_body<S: Simd, const R: usize>(
     grids: [&[f64]; R],
     factor: &[f64],
     out: [&mut [f64]; R],
-) {
+) -> [f64; R] {
     let start = axis.runs[0].start;
     for (grid, out) in grids.iter().zip(&out) {
         axis.check(
@@ -690,6 +820,7 @@ unsafe fn gather_scaled_body<S: Simd, const R: usize>(
     }
     let x = axis.x.as_ptr();
     let factor = factor.as_ptr();
+    let mut lowest = [S::splat(f64::INFINITY); R];
     let out = out.map(|out| out.as_mut_ptr().wrapping_sub(start));
     for run in axis.runs {
         let (middle, scale) = axis.frame(run);
@@ -699,7 +830,9 @@ unsafe fn gather_scaled_body<S: Simd, const R: usize>(
                 let weights = stencil_weights::<S>(stencil, v);
                 for r in 0..R {
                     let total = weigh::<S>(&weights, grids[r].as_ptr().add(run.cell));
-                    *out[r].wrapping_add(j) = total * *factor.add(j);
+                    let mean = total * *factor.add(j);
+                    lowest[r] = S::min(S::splat(mean), lowest[r]);
+                    *out[r].wrapping_add(j) = mean;
                 }
             }
             continue;
@@ -716,8 +849,9 @@ unsafe fn gather_scaled_body<S: Simd, const R: usize>(
             let v2 = S::mul(v, v);
             let scaled = S::load(factor.add(j));
             for r in 0..R {
-                let total = polynomial::<S>(&totals[r], v, v2);
-                S::store(out[r].wrapping_add(j), S::mul(total, scaled));
+                let mean = S::mul(polynomial::<S>(&totals[r], v, v2), scaled);
+                lowest[r] = S::min(mean, lowest[r]);
+                S::store(out[r].wrapping_add(j), mean);
             }
             j += S::N;
         }
@@ -727,11 +861,18 @@ unsafe fn gather_scaled_body<S: Simd, const R: usize>(
             let v2 = S::mul(v, v);
             let scaled = S::load_first(factor.add(j), left);
             for r in 0..R {
-                let total = polynomial::<S>(&totals[r], v, v2);
-                S::store_first(out[r].wrapping_add(j), S::mul(total, scaled), left);
+                let mean = S::mul(polynomial::<S>(&totals[r], v, v2), scaled);
+                let used = S::where_zero(S::ones_first(left), S::splat(f64::INFINITY), mean);
+                lowest[r] = S::min(used, lowest[r]);
+                S::store_first(out[r].wrapping_add(j), mean, left);
             }
         }
     }
+    let mut smallests = [f64::INFINITY; R];
+    for (value, lanes) in smallests.iter_mut().zip(lowest) {
+        *value = smallest::<S>(lanes);
+    }
+    smallests
 }
 
 #[cfg(test)]
@@ -785,7 +926,7 @@ mod tests {
                 let freq_out: Vec<f64> = (0..400).map(|i| 0.01 * 1.0233f64.powi(i)).collect();
                 for freq in [0.01, 0.537, 93.7] {
                     let grid = grid(isa, &[freq], &freq_out, bandwidth, true);
-                    let sums = grid.weights(&[freq], &freq_out);
+                    let (sums, _) = grid.weights(&[freq], &freq_out);
                     for (&f, &sum) in freq_out.iter().zip(&sums) {
                         let x = bandwidth * (f / freq).log10();
                         let tolerance = 1e-15 + 4e-16 * bandwidth;
@@ -805,7 +946,7 @@ mod tests {
                 let freq_out: Vec<f64> = (0..400).map(|i| 1.0233f64.powi(i)).collect();
                 let grid = grid(isa, &[1.0], &freq_out, bandwidth, false);
                 assert!(!grid.uses_fft() && grid.cells.count() > DIRECT_NODES);
-                let sums = grid.weights(&[1.0], &freq_out);
+                let (sums, _) = grid.weights(&[1.0], &freq_out);
                 for (&f, &sum) in freq_out.iter().zip(&sums) {
                     let x = bandwidth * f.log10();
                     // The second part is the rounding of `x` itself.
@@ -828,8 +969,8 @@ mod tests {
             assert!(tasks(grid.cells.input(&freq).runs, grid.grain).len() > 1);
             let mut one = vec![0.0; n];
             let mut four = vec![0.0; n];
-            let least = grid.smooth(&freq, &freq, &a, &mut one, 1);
-            assert_eq!(least, grid.smooth(&freq, &freq, &a, &mut four, 4));
+            grid.smooth(&freq, &freq, &a, &mut one, 1);
+            grid.smooth(&freq, &freq, &a, &mut four, 4);
             assert_eq!(one, four);
 
             let factor = vec![0.5; n];

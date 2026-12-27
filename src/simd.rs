@@ -31,11 +31,16 @@ pub trait Simd: Copy + 'static {
     unsafe fn mul_add(a: Self::V, b: Self::V, c: Self::V) -> Self::V;
     /// `c - a * b`.
     unsafe fn neg_mul_add(a: Self::V, b: Self::V, c: Self::V) -> Self::V;
+    /// `a` where it is less than `b`, or `b`, also where either is NaN.
     unsafe fn min(a: Self::V, b: Self::V) -> Self::V;
+    /// `a` where it is greater than `b`, or `b`, also where either is NaN.
+    unsafe fn max(a: Self::V, b: Self::V) -> Self::V;
     /// Lanes of `a` where `flag` is zero, of `b` elsewhere.
     unsafe fn where_zero(flag: Self::V, a: Self::V, b: Self::V) -> Self::V;
     /// How many leading lanes are below `bound`, for ascending lanes.
     unsafe fn count_below(v: Self::V, bound: Self::V) -> usize;
+    /// Whether any lane is below `bound`.
+    unsafe fn any_below(v: Self::V, bound: Self::V) -> bool;
     /// Sum of the lanes.
     unsafe fn sum(v: Self::V) -> f64;
 
@@ -150,6 +155,10 @@ mod x86 {
             _mm512_min_pd(a, b)
         }
         #[inline(always)]
+        unsafe fn max(a: __m512d, b: __m512d) -> __m512d {
+            _mm512_max_pd(a, b)
+        }
+        #[inline(always)]
         unsafe fn mul_add(a: __m512d, b: __m512d, c: __m512d) -> __m512d {
             _mm512_fmadd_pd(a, b, c)
         }
@@ -165,6 +174,10 @@ mod x86 {
         #[inline(always)]
         unsafe fn count_below(v: __m512d, bound: __m512d) -> usize {
             _mm512_cmp_pd_mask::<_CMP_LT_OQ>(v, bound).trailing_ones() as usize
+        }
+        #[inline(always)]
+        unsafe fn any_below(v: __m512d, bound: __m512d) -> bool {
+            _mm512_cmp_pd_mask::<_CMP_LT_OQ>(v, bound) != 0
         }
         #[inline(always)]
         unsafe fn sum(v: __m512d) -> f64 {
@@ -244,6 +257,10 @@ mod x86 {
             _mm256_min_pd(a, b)
         }
         #[inline(always)]
+        unsafe fn max(a: __m256d, b: __m256d) -> __m256d {
+            _mm256_max_pd(a, b)
+        }
+        #[inline(always)]
         unsafe fn mul_add(a: __m256d, b: __m256d, c: __m256d) -> __m256d {
             _mm256_fmadd_pd(a, b, c)
         }
@@ -260,6 +277,10 @@ mod x86 {
         unsafe fn count_below(v: __m256d, bound: __m256d) -> usize {
             let below = _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(v, bound));
             (below as u32).trailing_ones() as usize
+        }
+        #[inline(always)]
+        unsafe fn any_below(v: __m256d, bound: __m256d) -> bool {
+            _mm256_movemask_pd(_mm256_cmp_pd::<_CMP_LT_OQ>(v, bound)) != 0
         }
         #[inline(always)]
         unsafe fn sum(v: __m256d) -> f64 {
@@ -327,7 +348,12 @@ mod arm {
         }
         #[inline(always)]
         unsafe fn min(a: float64x2_t, b: float64x2_t) -> float64x2_t {
-            vminq_f64(a, b)
+            // `vminq_f64` would give NaN if `a` is.
+            vbslq_f64(vcltq_f64(a, b), a, b)
+        }
+        #[inline(always)]
+        unsafe fn max(a: float64x2_t, b: float64x2_t) -> float64x2_t {
+            vbslq_f64(vcgtq_f64(a, b), a, b)
         }
         #[inline(always)]
         unsafe fn mul_add(a: float64x2_t, b: float64x2_t, c: float64x2_t) -> float64x2_t {
@@ -347,6 +373,10 @@ mod arm {
             let first = vgetq_lane_u64::<0>(below) != 0;
             let second = vgetq_lane_u64::<1>(below) != 0;
             usize::from(first) + usize::from(first && second)
+        }
+        #[inline(always)]
+        unsafe fn any_below(v: float64x2_t, bound: float64x2_t) -> bool {
+            vmaxvq_u32(vreinterpretq_u32_u64(vcltq_f64(v, bound))) != 0
         }
         #[inline(always)]
         unsafe fn sum(v: float64x2_t) -> f64 {
@@ -401,6 +431,10 @@ impl Simd for Portable {
         lanes(|k| if a[k] < b[k] { a[k] } else { b[k] })
     }
     #[inline(always)]
+    unsafe fn max(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+        lanes(|k| if a[k] > b[k] { a[k] } else { b[k] })
+    }
+    #[inline(always)]
     unsafe fn mul_add(a: [f64; 4], b: [f64; 4], c: [f64; 4]) -> [f64; 4] {
         lanes(|k| a[k] * b[k] + c[k])
     }
@@ -415,6 +449,10 @@ impl Simd for Portable {
     #[inline(always)]
     unsafe fn count_below(v: [f64; 4], bound: [f64; 4]) -> usize {
         (0..4).take_while(|&k| v[k] < bound[k]).count()
+    }
+    #[inline(always)]
+    unsafe fn any_below(v: [f64; 4], bound: [f64; 4]) -> bool {
+        (0..4).any(|k| v[k] < bound[k])
     }
     #[inline(always)]
     unsafe fn sum(v: [f64; 4]) -> f64 {

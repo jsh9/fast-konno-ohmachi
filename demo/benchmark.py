@@ -4,7 +4,7 @@ Time fast_konno_ohmachi against pykooh, konnoohmachi, obspy and hvsrpy.
     pip install fast-konno-ohmachi pykooh obspy hvsrpy ipython scipy
     pip install git+https://github.com/HerrMuellerluedenscheid/konnoohmachi
     python demo/benchmark.py          # the exact window, in about 90 seconds
-    python demo/benchmark.py --tasks  # the other tables, in about a minute
+    python demo/benchmark.py --tasks  # the other tables, in about two minutes
     python demo/benchmark.py --chart  # redraws the SVG figures from RESULTS and FACTORS
 
 Every library smooths the Tohoku record in this folder, or every k-th sample
@@ -15,10 +15,11 @@ before anything is timed. Every result is compared with fast_konno_ohmachi's.
 pykooh's simplified=True cuts the window like method="truncated", and
 simplified=False sums over every frequency like method="exact". Its
 CachedSmoother stores the exact window as a dense matrix, one weight per pair,
-and has no batch method. konnoohmachi and obspy have the exact window only, and
-write one output per input. obspy gets normalize=True, which divides by the sum
-of weights as the others do. hvsrpy has the cut window only. It imports IPython
-without installing it.
+and has no batch method, so it smooths 64 spectra one after another.
+konnoohmachi and obspy have the exact window only, and write one output per
+input. obspy gets normalize=True, which divides by the sum of weights as the
+others do. hvsrpy has the cut window only. It imports IPython without
+installing it.
 """
 
 import argparse
@@ -165,8 +166,11 @@ def cached(freq, spec, outputs):
     check(result, reference)
     add("1 spectrum", ours, theirs)
     batch = spec * np.random.default_rng(0).uniform(0.5, 2.0, (64, 1))
-    ours, _ = best_time(lambda: weights.apply_many(batch, n_cores=1))
-    add("64 spectra", ours, 64 * theirs)
+    ours, results = best_time(lambda: weights.apply_many(batch, n_cores=1))
+    theirs, references = best_time(lambda: [smoother(row) for row in batch])
+    for result, reference in zip(results, references, strict=True):
+        check(result, reference)
+    add("64 spectra", ours, theirs)
     return rows
 
 

@@ -6,10 +6,11 @@ use numpy::ndarray::Array2;
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyType};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyFloat, PyString, PyType};
 
 use crate::kernel::{bad_core_count, parse_method, smooth_signal, Cores, KernelError, Plan};
 
+mod bounds;
 mod cells;
 mod direct;
 mod far;
@@ -65,6 +66,34 @@ fn unreadable(err: impl ToString) -> PyErr {
     ))
 }
 
+fn not_real(what: impl std::fmt::Display) -> PyErr {
+    PyTypeError::new_err(format!("expected real numbers, got {what}"))
+}
+
+fn complex_error() -> PyErr {
+    not_real("complex ones; smooth the amplitudes of a complex spectrum, numpy.abs(spectrum)")
+}
+
+/// Raises ``TypeError`` for text and complex numbers in an array of objects.
+/// NumPy would parse the one and cut off the other.
+fn check_objects(array: &Bound<'_, PyAny>) -> PyResult<()> {
+    let numbers = array.py().import("numbers")?;
+    let (complex, real) = (numbers.getattr("Complex")?, numbers.getattr("Real")?);
+    for item in array.getattr("flat")?.try_iter()? {
+        let item = item?;
+        if item.is_exact_instance_of::<PyFloat>() {
+            continue;
+        }
+        if item.is_instance_of::<PyString>() || item.is_instance_of::<PyBytes>() {
+            return Err(not_real(format!("an array with {}", item.repr()?)));
+        }
+        if item.is_instance(&complex)? && !item.is_instance(&real)? {
+            return Err(complex_error());
+        }
+    }
+    Ok(())
+}
+
 /// `numpy.require(array, float64, ["C", "A"])`: C-contiguous, aligned, native
 /// float64, flattened first when `flatten` is set. A contiguous array can
 /// still be misaligned (a byte buffer with an odd offset), so contiguity alone
@@ -82,15 +111,10 @@ fn f64_array<'py>(
     let mut array = numpy.call_method1("asarray", (obj,))?;
     let dtype = array.getattr("dtype")?;
     match dtype.getattr("kind")?.extract::<char>()? {
-        'b' | 'i' | 'u' | 'f' | 'O' => {}
-        'c' => return Err(PyTypeError::new_err(
-            "expected real numbers, got complex ones; smooth the amplitudes, numpy.abs(spectrum)",
-        )),
-        _ => {
-            return Err(PyTypeError::new_err(format!(
-                "expected real numbers, got dtype {dtype}"
-            )))
-        }
+        'b' | 'i' | 'u' | 'f' => {}
+        'O' => check_objects(&array)?,
+        'c' => return Err(complex_error()),
+        _ => return Err(not_real(format!("dtype {dtype}"))),
     }
     if flatten {
         array = array.call_method0("ravel")?;
@@ -209,9 +233,9 @@ fn smooth<'py>(
 /// ``bandwidth``. :meth:`apply` then skips that part, and :meth:`apply_many`
 /// smooths a whole batch. Results equal those of :func:`smooth` up to rounding.
 ///
-/// Short spectra store the weight of every (input, output) pair. Longer ones
-/// store a few values per frequency, so memory grows with ``len(freq_in) +
-/// len(freq_out)``, not with their product.
+/// Short spectra store the weight of every (input, output) pair, up to 64 MiB
+/// of them. Longer ones store a few values per frequency, so memory grows with
+/// ``len(freq_in) + len(freq_out)``, not with their product.
 ///
 /// The attributes ``freq_in``, ``freq_out``, ``bandwidth`` and ``method`` read
 /// back the constructor arguments, and the object pickles and copies by

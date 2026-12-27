@@ -26,7 +26,8 @@
 
 use std::cell::Cell;
 
-use crate::cells::{Axis, Cells};
+use crate::bounds::are_plain;
+use crate::cells::{ends, log_ratio, Axis, Cells};
 use crate::parallel::{for_each, split_lengths};
 use crate::simd::{multiversion, Isa, Simd};
 use crate::tables::{COSINES, COSINE_FREQ, COSINE_WEIGHT};
@@ -91,30 +92,51 @@ pub struct Sliding {
     isa: Isa,
 }
 
-/// Samples `low[c]..high[c]` have a frequency within a factor `10^decades` of
-/// output `c`.
-pub fn windows(freq_in: &[f64], freq_out: &[f64], decades: f64) -> (Vec<usize>, Vec<usize>) {
-    // The factor itself overflows from 308 decades on, but frequencies can be
-    // twice as far apart. Its fourth root only does when all are in reach.
-    let root = 10f64.powf(0.25 * decades);
-    let inverse = 1.0 / root;
+/// Samples `low[c]..high[c]` are those with `|ln(f / fc)| <= reach` for output `c`.
+pub fn windows(freq_in: &[f64], freq_out: &[f64], reach: f64) -> (Vec<usize>, Vec<usize>) {
+    /// Relative error of a product that stands for the end of a window, at most.
+    const ERROR: f64 = 1e-12;
+    // Near the smallest float64 it is larger: there, only logarithms count.
+    let (less, more) = if ends(freq_in, freq_out).0 < 1e-290 {
+        (0.0, f64::INFINITY)
+    } else {
+        (1.0 - ERROR, 1.0 + ERROR)
+    };
+    // The factor itself overflows before all frequencies are in reach, but its
+    // square root does not.
+    let up = (0.5 * reach).exp();
+    let down = 1.0 / up;
     let mut low = Vec::with_capacity(freq_out.len());
     let mut high = Vec::with_capacity(freq_out.len());
     let (mut from, mut to) = (0, 0);
     for &fc in freq_out {
-        let least = fc * inverse * inverse * inverse * inverse;
-        let most = fc * root * root * root * root;
-        while from < freq_in.len() && freq_in[from] < least {
+        let start = fc * down * down;
+        while from < freq_in.len() && freq_in[from] < start * less {
             from += 1;
         }
+        if from < freq_in.len() && freq_in[from] < start * more {
+            from = skip(freq_in, from, start * more, |f| log_ratio(f, fc) < -reach);
+        }
+        let end = fc * up * up;
         to = to.max(from);
-        while to < freq_in.len() && freq_in[to] <= most {
+        while to < freq_in.len() && freq_in[to] < end * less {
             to += 1;
+        }
+        if to < freq_in.len() && freq_in[to] < end * more {
+            to = skip(freq_in, to, end * more, |f| log_ratio(f, fc) <= reach);
         }
         low.push(from);
         high.push(to);
     }
     (low, high)
+}
+
+/// The first value from `at` on that is not below `bound` or not `among` those
+/// to skip.
+#[cold]
+fn skip(freq: &[f64], at: usize, bound: f64, among: impl Fn(f64) -> bool) -> usize {
+    let rest = freq[at..].iter();
+    at + rest.take_while(|&&f| f < bound && among(f)).count()
 }
 
 /// Splits outputs into groups. A new group starts where a window no longer
@@ -275,7 +297,8 @@ impl Sliding {
     }
 
     /// Weighted mean of `signal` at every output, into `out`. Returns the
-    /// [`Sliding::thin`] outputs.
+    /// [`Sliding::thin`] outputs, and whether [`crate::bounds::settle`] would
+    /// change nothing at the others.
     pub fn smooth(
         &self,
         freq_in: &[f64],
@@ -283,12 +306,13 @@ impl Sliding {
         signal: &[f64],
         out: &mut [f64],
         workers: usize,
-    ) -> Vec<(usize, usize, usize)> {
+    ) -> (Vec<(usize, usize, usize)>, bool) {
         let sums = self.sums::<1, 2>(sweep_weighted, freq_in, freq_out, [signal], workers);
         for (value, [total, weight]) in out.iter_mut().zip(&sums) {
             *value = total / weight;
         }
-        self.thin(sums.iter().map(|&[_, weight]| weight))
+        let thin = self.thin(sums.iter().map(|&[_, weight]| weight));
+        (thin, are_plain(self.isa, out))
     }
 
     /// Outputs `(c, low, high)` that only see a few samples near the ends of
@@ -312,7 +336,8 @@ impl Sliding {
         sums.into_iter().map(|[weight]| weight).collect()
     }
 
-    /// Window sums of one signal times `factor`, one factor per output.
+    /// Window sums of one signal times `factor`, one factor per output. Returns
+    /// whether [`crate::bounds::settle`] would change nothing.
     pub fn apply(
         &self,
         freq_in: &[f64],
@@ -321,11 +346,12 @@ impl Sliding {
         signal: &[f64],
         out: &mut [f64],
         workers: usize,
-    ) {
+    ) -> bool {
         let sums = self.sums::<1, 1>(sweep_1, freq_in, freq_out, [signal], workers);
         for ((value, [total]), factor) in out.iter_mut().zip(sums).zip(factor) {
             *value = total * factor;
         }
+        are_plain(self.isa, out)
     }
 
     /// [`Sliding::apply`] on four signals at once, with the same results. The
@@ -337,13 +363,16 @@ impl Sliding {
         factor: &[f64],
         signals: [&[f64]; 4],
         out: [&mut [f64]; 4],
-    ) {
+    ) -> [bool; 4] {
         let sums = self.sums::<4, 4>(sweep_4, freq_in, freq_out, signals, 1);
+        let mut settled = [false; 4];
         for (r, out) in out.into_iter().enumerate() {
             for ((value, totals), factor) in out.iter_mut().zip(&sums).zip(factor) {
                 *value = totals[r] * factor;
             }
+            settled[r] = are_plain(self.isa, out);
         }
+        settled
     }
 }
 
@@ -600,7 +629,7 @@ mod tests {
     use crate::direct::{Positions, Window};
 
     fn sliding(isa: Isa, freq_in: &[f64], freq_out: &[f64], bandwidth: f64) -> Sliding {
-        let (low, high) = windows(freq_in, freq_out, (3.0 + 1e-9) / bandwidth);
+        let (low, high) = windows(freq_in, freq_out, 3.0 * std::f64::consts::LN_10 / bandwidth);
         let count = cell_count(freq_in, freq_out, bandwidth, CUT_STEP) as usize;
         let same = freq_in == freq_out;
         let cells = Cells::new(isa, freq_in, freq_out, bandwidth, CUT_STEP, count, same);
@@ -625,7 +654,7 @@ mod tests {
     fn windows_are_the_samples_within_the_ratio() {
         let freq_in = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         let freq_out = [0.1, 1.0, 1.9, 4.0, 7.9, 100.0];
-        let (low, high) = windows(&freq_in, &freq_out, 2.0001f64.log10());
+        let (low, high) = windows(&freq_in, &freq_out, 2.0001f64.ln());
         assert_eq!(low, [0, 0, 0, 1, 3, 8]);
         assert_eq!(high, [0, 2, 3, 8, 8, 8]);
     }
@@ -633,7 +662,7 @@ mod tests {
     #[test]
     fn groups_share_a_split_inside_every_window() {
         let freq: Vec<f64> = (1..=500).map(|i| f64::from(i) * 0.1).collect();
-        let (low, high) = windows(&freq, &freq, 1.2f64.log10());
+        let (low, high) = windows(&freq, &freq, 1.2f64.ln());
         let groups = group(&low, &high);
         assert!(groups.len() > 10);
         let mut next = 0;
@@ -647,6 +676,33 @@ mod tests {
             next = g.end;
         }
         assert_eq!(next, freq.len());
+    }
+
+    /// Windows of more samples than fit in a [`BLOCK`], with outputs so far apart
+    /// that some legs reach none.
+    #[test]
+    fn long_windows_match_direct_sums() {
+        let n = 8 * BLOCK;
+        let freq_in: Vec<f64> = (1..=n).map(|i| i as f64 * 1e-3).collect();
+        let signal: Vec<f64> = (0..n).map(|i| 1.0 + ((i * 7919) % 101) as f64).collect();
+        for (outputs, ratio) in [(9, 1.6f64), (400, 1.01)] {
+            let freq_out: Vec<f64> = (0..outputs).map(|i| 1.2 * ratio.powi(i)).collect();
+            for isa in Isa::all() {
+                let plan = sliding(isa, &freq_in, &freq_out, 8.0);
+                let mut found = [vec![0.0; freq_out.len()], vec![0.0; freq_out.len()]];
+                for (workers, out) in [1, 3].into_iter().zip(&mut found) {
+                    plan.smooth(&freq_in, &freq_out, &signal, out, workers);
+                }
+                assert_eq!(found[0], found[1]);
+                let positions = Positions::new(isa, &freq_in, &freq_out, 8.0, (0, n));
+                for (c, &fc) in freq_out.iter().enumerate() {
+                    let (from, to) = (plan.low[c], plan.high[c]);
+                    let [total, weight] = positions.sum(Window::Cut, fc, &signal, from, to);
+                    let error = (found[0][c] / (total / weight) - 1.0).abs();
+                    assert!(error < 1e-11, "{isa:?} {outputs} {c}: {error:e}");
+                }
+            }
+        }
     }
 
     /// Against direct sums, on grids with gaps, with every instruction set,
@@ -664,7 +720,7 @@ mod tests {
                 for bandwidth in [0.9, 10.0, 40.0] {
                     let plan = sliding(isa, &freq_in, freq_out, bandwidth);
                     let mut out = vec![0.0; freq_out.len()];
-                    let thin = plan.smooth(&freq_in, freq_out, &signals[0], &mut out, 1);
+                    let (thin, _) = plan.smooth(&freq_in, freq_out, &signals[0], &mut out, 1);
                     let mut threaded = vec![0.0; freq_out.len()];
                     plan.smooth(&freq_in, freq_out, &signals[0], &mut threaded, 3);
                     let positions = Positions::new(isa, &freq_in, freq_out, bandwidth, (0, n));

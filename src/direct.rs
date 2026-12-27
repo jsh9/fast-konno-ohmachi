@@ -39,6 +39,12 @@ pub enum Window {
     Cut,
 }
 
+/// Whether direct sums take a logarithm for every pair, which costs far more.
+pub fn is_long(freq_in: &[f64], freq_out: &[f64], bandwidth: f64) -> bool {
+    let (low, high) = ends(freq_in, freq_out);
+    bandwidth / LN_10 * log_ratio(high, low) > LONGEST_AXIS
+}
+
 impl Positions {
     /// Positions of the samples `first..end`, the only ones later calls may
     /// name.
@@ -55,7 +61,7 @@ impl Positions {
             first,
             scale: bandwidth / LN_10,
             reference: low.sqrt() * high.sqrt(),
-            long: bandwidth / LN_10 * log_ratio(high, low) > LONGEST_AXIS,
+            long: is_long(freq_in, freq_out, bandwidth),
             isa,
         };
         let samples = freq_in[first..end].iter();
@@ -281,6 +287,34 @@ mod tests {
                     assert!((sums[0] - expected[0]).abs() < 1e-13);
                     assert!((sums[1] - expected[1]).abs() < 1e-13);
                 }
+            }
+        }
+    }
+
+    /// Samples near an output and far from the middle of a very long axis.
+    #[test]
+    fn long_axes_keep_every_digit() {
+        let steps: Vec<f64> = (-50..=50).map(|i| f64::from(i) / 2f64.powi(26)).collect();
+        let mut freq: Vec<f64> = steps.iter().map(|step| 1.0 + step).collect();
+        freq.push(1e6);
+        let signal: Vec<f64> = (0..freq.len()).map(|i| 1.0 + (i % 7) as f64).collect();
+        for bandwidth in [3e6, 1e8] {
+            assert!(is_long(&freq, &freq, bandwidth));
+            let (mut total, mut sum) = (0.0, 0.0);
+            for (step, s) in steps.iter().zip(&signal) {
+                let t = bandwidth / LN_10 * step.ln_1p();
+                let weight = if t == 0.0 { 1.0 } else { (t.sin() / t).powi(4) };
+                total += weight * s;
+                sum += weight;
+            }
+            for isa in Isa::all() {
+                let positions = Positions::new(isa, &freq, &freq, bandwidth, (0, freq.len()));
+                let [found, weight] = positions.sum(Window::Exact, 1.0, &signal, 0, freq.len());
+                let error = (found / weight) / (total / sum) - 1.0;
+                assert!(error.abs() < 1e-14, "{isa:?} {bandwidth} {error:e}");
+                let mut weights = vec![0.0; freq.len()];
+                positions.weights(Window::Exact, 1.0, 0, freq.len(), &mut weights);
+                assert!((weights.iter().sum::<f64>() / sum - 1.0).abs() < 1e-14);
             }
         }
     }

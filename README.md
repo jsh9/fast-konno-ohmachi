@@ -196,7 +196,7 @@ Below 0.01 Hz, 18 of the 419 outputs have no point of the spectrum inside the tr
 
 ### 5.3. Many spectra, full window
 
-This compares `PrecomputedWeights` with `CachedSmoother` of pykooh, which stores a matrix with one weight for every pair of frequencies (1.8 GB for 15,000 outputs). The times are from the Linux computer.
+This compares `PrecomputedWeights` with `CachedSmoother` of pykooh, which stores a matrix with one weight for every pair of frequencies (1.8 GB for 15,000 outputs). `CachedSmoother` has no batch method, so its time for 64 spectra is 64 times its time for one. The times are from the Linux computer.
 
 | Task | Outputs | fast-konno-ohmachi (ms) | pykooh (ms) | Speedup |
 |---|---|---|---|---|

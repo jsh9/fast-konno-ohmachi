@@ -45,7 +45,7 @@ def _formula(amplitude, frequency, outputs, bandwidth, window):
     x = bandwidth * np.log10(frequency[None, :] / outputs[:, None])
     weights = np.sinc(x / np.pi) ** 4
     if window == "cut":
-        weights[np.abs(x) > 3 + 1e-9] = 0
+        weights[np.abs(x) > 3 + 1e-12] = 0
     with np.errstate(invalid="ignore"):  # no sample in a cut window: NaN
         return weights @ amplitude / weights.sum(axis=1)
 
