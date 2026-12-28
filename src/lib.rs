@@ -3,12 +3,10 @@
 use std::sync::Arc;
 
 use numpy::ndarray::Array2;
-use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods,
-};
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyType};
+use pyo3::types::{PyAny, PyBool, PyDict, PyFloat, PyInt, PyType};
 
 use crate::kernel::{bad_core_count, parse_method, smooth_signal, Cores, KernelError, Plan};
 
@@ -81,37 +79,42 @@ fn complex_error() -> PyErr {
 /// and turn ``None`` into NaN.
 fn check_objects(array: &Bound<'_, PyAny>) -> PyResult<()> {
     let py = array.py();
-    let numbers = py.import("numbers")?;
+    let (numbers, numpy) = (py.import("numbers")?, py.import("numpy")?);
     let decimal = py.import("decimal")?.getattr("Decimal")?;
-    let real = (numbers.getattr("Real")?, decimal).into_pyobject(py)?;
-    let mut last: Option<Bound<'_, PyType>> = None;
+    let real = (numbers.getattr("Real")?, decimal, numpy.getattr("bool_")?).into_pyobject(py)?;
+    // To NumPy, a time difference is an integer.
+    let duration = numpy.getattr("timedelta64")?;
+    // Other classes seen so far whose instances are all real numbers.
+    let mut known: Vec<Bound<'_, PyType>> = Vec::new();
     for item in array.getattr("flat")?.try_iter()? {
         let item = item?;
-        let class = item.get_type();
-        // Most arrays hold one type, and then only its first item takes time.
-        if last.as_ref().is_some_and(|last| last.is(&class)) {
+        if item.is_exact_instance_of::<PyFloat>()
+            || item.is_exact_instance_of::<PyInt>()
+            || item.is_exact_instance_of::<PyBool>()
+        {
             continue;
         }
-        // NumPy's scalars and arrays without dimensions say what they hold.
+        let class = item.get_type();
+        if known.iter().any(|known| known.is(&class)) {
+            continue;
+        }
+        if class.is_subclass(&real)? && !class.is_subclass(&duration)? {
+            known.push(class);
+            continue;
+        }
+        // An array without dimensions, or a proxy of one, says what it holds, but
+        // its class does not.
         let kind = item
             .getattr("dtype")
             .and_then(|dtype| dtype.getattr("kind")?.extract::<char>());
-        let (is_real, is_complex) = match kind {
-            Ok(kind) => ("biuf".contains(kind), kind == 'c'),
-            Err(_) => (
-                item.is_instance(&real)?,
-                item.is_instance(&numbers.getattr("Complex")?)?,
-            ),
-        };
-        if !is_real {
-            return Err(if is_complex {
-                complex_error()
-            } else {
-                not_real(format!("an array with {}", item.repr()?))
-            });
+        match kind {
+            Ok('b' | 'i' | 'u' | 'f') => {}
+            Ok('c') => return Err(complex_error()),
+            Err(_) if item.is_instance(&numbers.getattr("Complex")?)? => {
+                return Err(complex_error());
+            }
+            _ => return Err(not_real(format!("an array with {}", item.repr()?))),
         }
-        // The type of an array does not say what the next one holds.
-        last = (!item.is_instance_of::<PyUntypedArray>()).then_some(class);
     }
     Ok(())
 }

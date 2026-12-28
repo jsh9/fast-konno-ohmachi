@@ -9,6 +9,7 @@
 //! outputs instead of their product (`grid` for the exact window, `sliding` for
 //! the cut one). The estimates in [`cost`] pick the cheaper.
 
+use std::alloc::{alloc_zeroed, Layout};
 use std::mem::take;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,7 +19,7 @@ use crate::bounds::settle;
 use crate::cells::{cell_count, Cells};
 use crate::direct::{dot, is_long, Positions, Window};
 use crate::grid::Grid;
-use crate::parallel::for_each;
+use crate::parallel::{for_each, split_lengths};
 use crate::simd::{multiversion, Isa, Simd};
 use crate::sliding::{windows, Sliding, CUT_STEP};
 use crate::tables::{STENCIL, STEP};
@@ -458,7 +459,7 @@ impl<'a> Problem<'a> {
             return Ok(());
         }
         let freq_out: Vec<f64> = outputs.iter().map(|&c| self.freq_out[c]).collect();
-        let mut some = vec![0.0; freq_out.len()];
+        let mut some = zeros(freq_out.len())?;
         self.at(&freq_out)
             .smooth_exact(signal, &mut some, cores, route)?;
         for (c, value) in outputs.into_iter().zip(some) {
@@ -508,20 +509,22 @@ pub fn smooth_signal(
             freq_in.len()
         )));
     }
-    let mut out = vec![0.0; freq_out.len()];
+    let mut out = zeros(freq_out.len())?;
     let smooth = |signal: &[f64], out: &mut [f64]| match method {
         Method::Exact => problem.smooth_exact(signal, out, cores, Route::Fft),
         Method::Truncated => problem.smooth_cut(signal, out, cores).map(|()| false),
     };
     if !smooth(signal, &mut out)? {
-        settle(problem.isa, signal, &mut out, |signal, out| {
+        let everywhere = method == Method::Exact;
+        settle(problem.isa, signal, &mut out, everywhere, |signal, out| {
             smooth(signal, out).map(drop)
         })?;
     }
     Ok(out)
 }
 
-/// Direct sums at the outputs `(c, from, to)` over the samples `from..to`.
+/// Direct sums at the outputs `(c, from, to)`, ascending in `c`, over the samples
+/// `from..to`.
 struct Direct {
     positions: Positions,
     window: Window,
@@ -563,28 +566,36 @@ impl Direct {
         out: &mut [f64],
         workers: usize,
     ) -> Result<(), usize> {
-        let mut means = vec![0.0; self.outputs.len()];
         let grain = self.outputs.len().div_ceil(8 * workers).max(1);
-        let pieces = self.outputs.chunks(grain).zip(means.chunks_mut(grain));
+        // Each piece of `out` ends with the last output of its chunk.
+        let mut end = 0;
+        let pieces = self.outputs.chunks(grain).map(|outputs| {
+            let start = end;
+            end = outputs[outputs.len() - 1].0 + 1;
+            (start, outputs)
+        });
+        let pieces: Vec<_> = pieces.collect();
+        let lengths = pieces
+            .iter()
+            .map(|(start, outputs)| outputs[outputs.len() - 1].0 + 1 - start);
+        let means = split_lengths(out, lengths);
         let failed = AtomicUsize::new(usize::MAX);
-        for_each(workers, pieces.collect(), |(outputs, means)| {
-            for (&(c, from, to), mean) in outputs.iter().zip(means) {
+        let tasks = pieces.iter().zip(means).collect();
+        for_each(workers, tasks, |((start, outputs), means)| {
+            for &(c, from, to) in *outputs {
                 let fc = freq_out[c];
                 let [total, weight] = self.positions.sum(self.window, fc, signal, from, to);
-                if weight <= 0.0 {
+                if weight > 0.0 {
+                    means[c - start] = total / weight;
+                } else {
                     failed.fetch_min(c, Ordering::Relaxed);
                 }
-                *mean = total / weight;
             }
         });
-        let failed = failed.into_inner();
-        if failed < usize::MAX {
-            return Err(failed);
+        match failed.into_inner() {
+            usize::MAX => Ok(()),
+            c => Err(c),
         }
-        for (&(c, _, _), mean) in self.outputs.iter().zip(means) {
-            out[c] = mean;
-        }
-        Ok(())
     }
 }
 
@@ -696,9 +707,23 @@ impl Kind {
     }
 }
 
-/// `1 / weight` for every output.
-fn inverses(weights: Vec<f64>) -> Vec<f64> {
-    weights.into_iter().map(|weight| 1.0 / weight).collect()
+/// What to divide an output with this sum of weights by. One without weight is
+/// left to another method, and gets zero. A division by zero would do no harm by
+/// itself, but a process can ask to be stopped by one.
+pub fn divisor(weight: f64) -> f64 {
+    if weight > 0.0 {
+        weight
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// One over the sum of weights of every output.
+fn inverses(mut weights: Vec<f64>) -> Vec<f64> {
+    // Two loops, because the compiler would divide first and choose later.
+    weights.iter_mut().for_each(|w| *w = divisor(*w));
+    weights.iter_mut().for_each(|w| *w = 1.0 / *w);
+    weights
 }
 
 impl Plan {
@@ -810,7 +835,7 @@ impl Plan {
                 self.freq_in.len()
             )));
         }
-        let mut out = vec![0.0; self.freq_out.len()];
+        let mut out = zeros(self.freq_out.len())?;
         self.apply_rows(signal, &mut out, cores.workers(self.time))?;
         Ok(out)
     }
@@ -868,7 +893,8 @@ impl Plan {
             let settled = self.apply_few(signals, out, workers)?;
             let rows = signals.chunks(n_in).zip(out.chunks_mut(n_out));
             for ((signal, out), _) in rows.zip(settled).filter(|(_, settled)| !settled) {
-                settle(self.isa, signal, out, |signal, out| {
+                let everywhere = self.method == Method::Exact;
+                settle(self.isa, signal, out, everywhere, |signal, out| {
                     self.apply_few(signal, out, workers).map(drop)
                 })?;
             }
@@ -941,24 +967,39 @@ impl Plan {
     }
 }
 
-/// A zeroed `n_rows * n_out` result, or `MemoryError` instead of an abort when
-/// it does not fit. `n_out` does not depend on the input width, so this can be
-/// far larger than anything the caller passed in.
+/// `count` zeros, or `MemoryError` instead of an abort when they do not fit.
+pub fn zeros(count: usize) -> Result<Vec<f64>, KernelError> {
+    zeros_or(count, || {
+        format!("could not allocate {count} numbers to smooth a spectrum")
+    })
+}
+
+fn zeros_or(count: usize, message: impl Fn() -> String) -> Result<Vec<f64>, KernelError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let layout = Layout::array::<f64>(count).map_err(|_| KernelError::Memory(message()))?;
+    // SAFETY: the layout is not empty. A `Vec` frees with the same layout, and
+    // eight zero bytes are the number zero.
+    unsafe {
+        let start = alloc_zeroed(layout).cast::<f64>();
+        if start.is_null() {
+            return Err(KernelError::Memory(message()));
+        }
+        Ok(Vec::from_raw_parts(start, count, count))
+    }
+}
+
+/// A zeroed `n_rows * n_out` result. `n_out` does not depend on the input width,
+/// so this can be far larger than anything the caller passed in.
 fn zeroed_output(n_rows: usize, n_out: usize) -> Result<Vec<f64>, KernelError> {
-    let too_large = |bytes: String| {
-        KernelError::Memory(format!(
-            "could not allocate {bytes} bytes for a result of {n_rows} rows and {n_out} output \
-             frequencies; pass fewer rows per call or fewer output frequencies"
-        ))
-    };
-    let len = n_rows
-        .checked_mul(n_out)
-        .ok_or_else(|| too_large("more than usize::MAX".to_string()))?;
-    let mut flat = Vec::new();
-    flat.try_reserve_exact(len)
-        .map_err(|_| too_large(len.saturating_mul(std::mem::size_of::<f64>()).to_string()))?;
-    flat.resize(len, 0.0);
-    Ok(flat)
+    let count = n_rows.saturating_mul(n_out);
+    zeros_or(count, || {
+        format!(
+            "could not allocate {n_rows} rows of {n_out} output frequencies; pass fewer rows per \
+             call or fewer output frequencies"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1252,7 +1293,7 @@ mod tests {
             assert_eq!(many, [&one[..], &one[..]].concat());
         }
         let far: Vec<f64> = (0..100).map(|i| 1e300 * (1.0 + f64::from(i))).collect();
-        let plan = Plan::new(band[..].into(), far[..].into(), 1e82, Method::Exact);
+        let plan = Plan::new(band[..].into(), far[..].into(), 1e306, Method::Exact);
         assert!(matches!(plan, Err(KernelError::Invalid(m)) if m.contains("summed to zero")));
     }
 
@@ -1411,13 +1452,12 @@ mod tests {
 
     #[test]
     fn a_window_of_zeros_is_an_error() {
-        // Not at a zero of the sine, where the weight comes out near 1e-60, but
-        // so far away that it underflows.
+        // So far away that the distance overflows.
         let error = smooth_signal(
             &[1.0],
             &[1e300],
             &[1.0],
-            1e82,
+            1e306,
             Method::Exact,
             Cores::AtMost(1),
         );

@@ -15,7 +15,7 @@ before anything is timed. Every result is compared with fast_konno_ohmachi's.
 pykooh's simplified=True cuts the window like method="truncated", and
 simplified=False sums over every frequency like method="exact". Its
 CachedSmoother stores the exact window as a dense matrix, one weight per pair,
-and has no batch method, so it smooths 64 spectra one after another.
+and has no batch method, so 64 spectra count as 64 times one.
 konnoohmachi and obspy have the exact window only, and write one output per
 input. obspy gets normalize=True, which divides by the sum of weights as the
 others do. hvsrpy has the cut window only. It imports IPython without
@@ -167,10 +167,10 @@ def cached(freq, spec, outputs):
     add("1 spectrum", ours, theirs)
     batch = spec * np.random.default_rng(0).uniform(0.5, 2.0, (64, 1))
     ours, results = best_time(lambda: weights.apply_many(batch, n_cores=1))
-    theirs, references = best_time(lambda: [smoother(row) for row in batch])
-    for result, reference in zip(results, references, strict=True):
-        check(result, reference)
-    add("64 spectra", ours, theirs)
+    for row, result in zip(batch, results, strict=True):
+        check(result, smoother(row))
+    # A loop over the spectra takes slightly longer than this.
+    add("64 spectra", ours, len(batch) * theirs)
     return rows
 
 

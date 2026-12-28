@@ -107,7 +107,7 @@ The window of Konno and Ohmachi (1998) extends over all frequencies. Some progra
 smoothed = ko.smooth(spectrum, freq, bandwidth=40, method="truncated")
 ```
 
-This is equivalent to hvsrpy, and to pykooh with `simplified=True`. If a frequency lies exactly on the edge of the window, which can happen with logarithmic spacing, this library includes it. In the others, rounding decides, and the results can differ by about 1e-6. It is slower than the default, `method="exact"`, on all but short spectra.
+hvsrpy, and pykooh with `simplified=True`, use this window as well. They differ where it contains few or no points of the spectrum, for example at low frequencies: pykooh returns NaN if the weights add up to 0.3 or less, and hvsrpy returns 0 if the window is empty. This library uses the full window if the truncated one is empty, so every output has a value. If a frequency lies exactly on the edge of the window, which can happen with logarithmic spacing, this library includes it. In the others, rounding decides, and the results can differ by about 1e-6. It is slower than the default, `method="exact"`, on all but short spectra.
 
 ### 3.5. Use several CPU cores
 
@@ -196,7 +196,7 @@ Below 0.01 Hz, 18 of the 419 outputs have no point of the spectrum inside the tr
 
 ### 5.3. Many spectra, full window
 
-This compares `PrecomputedWeights` with `CachedSmoother` of pykooh, which stores a matrix with one weight for every pair of frequencies (1.8 GB for 15,000 outputs). `CachedSmoother` has no batch method. For 64 spectra, the table lists 64 times its time for one, and a loop over 64 spectra was measured to take 1.5% more than that. The times are from the Linux computer.
+This compares `PrecomputedWeights` with `CachedSmoother` of pykooh, which stores a matrix with one weight for every pair of frequencies (1.8 GB for 15,000 outputs). `CachedSmoother` has no batch method, so the table lists 64 times its time for one spectrum. A loop over 64 spectra takes slightly longer than that. The times are from the Linux computer.
 
 | Task | Outputs | fast-konno-ohmachi (ms) | pykooh (ms) | Speedup |
 |---|---|---|---|---|
@@ -228,4 +228,4 @@ The tests smooth the spectra of the three earthquakes in [Section 4](#4-examples
 The errors are larger in two situations:
 
 - They are relative to the largest amplitude in the neighborhood of an output. Next to an isolated peak that is a million times higher than its surroundings, they are about 1e-11 for the full window and 1e-8 for the truncated one.
-- With the full window, they reach about 3e-10 at outputs for which almost all samples lie near zeros of the window. This occurs between the lowest frequencies of a spectrum if the bandwidth is high. It also occurs next to a very narrow band that contains almost all samples. If such a band is also a peak, both effects multiply. If all samples lie at a zero to within rounding, the formula itself loses more digits than that in double precision.
+- With the full window, they reach about 3e-10 at outputs for which almost all samples lie near zeros of the window. This occurs between the lowest frequencies of a spectrum if the bandwidth is high. It also occurs next to a very narrow band that contains almost all samples. If such a band is also a peak, both effects multiply. If all samples lie even closer to a zero, so that `x = b log10(f / fc)` differs from it by a small fraction d of itself, the error is about 1e-15 / d, because double precision does not resolve that difference any better.

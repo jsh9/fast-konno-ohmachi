@@ -77,28 +77,36 @@ impl Positions {
         }
     }
 
-    /// The weight of a pair on a long axis.
-    fn long_weight(&self, f: f64, fc: f64) -> f64 {
-        let t = self.scale * log_ratio(f, fc);
-        if t == 0.0 {
-            1.0
-        } else if t.is_finite() {
-            (t.sin() / t).powi(4)
-        } else {
-            0.0
-        }
+    /// The weights at `fc` of the ascending frequencies `freq` on a long axis, up
+    /// to a common factor. It keeps the largest weights near one: the fourth power
+    /// of a distance can be too small for a float64.
+    fn long_weights<'a>(&'a self, freq: &'a [f64], fc: f64) -> impl Iterator<Item = f64> + 'a {
+        let distance = move |f: f64| self.scale * log_ratio(f, fc);
+        let above = freq.partition_point(|&f| f < fc);
+        let nearest = freq[above.max(1) - 1..freq.len().min(above + 1)].iter();
+        let nearest = nearest.map(|&f| distance(f).abs());
+        let nearest = nearest.fold(f64::INFINITY, f64::min).max(1.0);
+        freq.iter().map(move |&f| {
+            let t = distance(f);
+            if t == 0.0 {
+                1.0
+            } else if t.is_finite() {
+                (t.sin() * (nearest / t)).powi(4)
+            } else {
+                0.0
+            }
+        })
     }
 
     /// `(sum of weight * signal, sum of weight)` at output frequency `fc` over
-    /// the samples `from..to`.
+    /// the samples `from..to`, both times the same number.
     pub fn sum(&self, window: Window, fc: f64, signal: &[f64], from: usize, to: usize) -> [f64; 2] {
         let x = &self.x[from - self.first..to - self.first];
         let signal = &signal[from..to];
         let y = self.of(fc);
         if self.long {
             let mut sums = [0.0; 2];
-            for (&f, s) in x.iter().zip(signal) {
-                let weight = self.long_weight(f, fc);
+            for (weight, s) in self.long_weights(x, fc).zip(signal) {
                 sums[0] += weight * s;
                 sums[1] += weight;
             }
@@ -110,13 +118,14 @@ impl Positions {
         }
     }
 
-    /// The weights of the samples `from..to` at output frequency `fc`.
+    /// The weights of the samples `from..to` at output frequency `fc`, times the
+    /// same number.
     pub fn weights(&self, window: Window, fc: f64, from: usize, to: usize, weights: &mut [f64]) {
         let x = &self.x[from - self.first..to - self.first];
         let y = self.of(fc);
         if self.long {
-            for (weight, &f) in weights.iter_mut().zip(x) {
-                *weight = self.long_weight(f, fc);
+            for (weight, value) in weights.iter_mut().zip(self.long_weights(x, fc)) {
+                *weight = value;
             }
             return;
         }
@@ -161,7 +170,10 @@ unsafe fn weight<S: Simd, const CUT: bool>(t: S::V) -> S::V {
         let r = S::neg_mul_add(turns, S::splat(std::f64::consts::PI), t);
         // The part of pi that float64 rounds off.
         let r = S::neg_mul_add(turns, S::splat(1.224_646_799_147_353_2e-16), r);
-        let ratio = S::where_zero(turns, S::splat(1.0), S::div(r, t));
+        // Without turns, r is t and the ratio is one, also where both are zero.
+        // With turns, t is far too large for the nudge to change it.
+        let nudge = S::splat(1.234_567_89e-300);
+        let ratio = S::div(S::add(r, nudge), S::add(t, nudge));
         S::mul(sinc::<S>(r, REDUCED_TERMS), ratio)
     };
     let square = S::mul(sinc, sinc);

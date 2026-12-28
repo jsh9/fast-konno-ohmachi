@@ -1,4 +1,5 @@
 import copy
+import ctypes
 import importlib.metadata
 import os
 import pickle
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import weakref
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -446,6 +448,9 @@ def test_a_band_so_narrow_that_its_weights_vanish_together(width, bandwidth, n, 
         smoothed = ko.smooth(signal, freq, bandwidth, freq_out=outputs, method=method)
         applied = weights.apply(signal)
         np.testing.assert_allclose(applied, smoothed, rtol=1e-8)
+        # Rounding the frequencies has an effect of about 1e-16 / width.
+        reference = _reference(signal, freq, outputs[::7], bandwidth, method)
+        np.testing.assert_allclose(smoothed[::7], reference, rtol=1e-9 + 3e-15 / width)
         assert smoothed.min() >= signal.min() * (1 - 1e-9)
         assert smoothed.max() <= signal.max() * (1 + 1e-9)
         ones = ko.smooth(np.ones(n), freq, bandwidth, freq_out=outputs, method=method)
@@ -533,29 +538,88 @@ def test_samples_near_the_smallest_float_keep_their_digits(freq, method):
         np.testing.assert_allclose(smooth(2.0**-1052 * signal), 2.0**-1052 * expected, rtol=1e-5)
 
 
-def test_small_samples_survive_next_to_the_largest_floats():
-    # Every truncated window holds one sample or two.
-    for signal, expected in [
-        ([1e308, 1e-300, 0.0], [1e308, 1e-300, 0.0]),
-        ([1e308, -1e-300, 5e-324], [1e308, -1e-300, 5e-324]),
-        ([np.inf, 1e308, np.nan], [np.inf, 1e308, np.nan]),
+def _formula_by_window(signal, freq, freq_out, bandwidth, method):
+    """Means of any numbers: every window is scaled by its own largest sample."""
+    means = []
+    for fc in freq_out:
+        x = bandwidth * np.log10(freq / fc)
+        window = np.sinc(x / np.pi) ** 4
+        inside = np.abs(x) <= 3
+        if method == "truncated" and inside.any():
+            window = np.where(inside, window, 0)
+        seen = signal[window > 0]
+        if not np.isfinite(seen).all():
+            means.append(seen[~np.isfinite(seen)].sum())
+            continue
+        peak = np.abs(seen).max(initial=0) or 1.0
+        means.append(peak * (window[window > 0] @ (seen / peak) / window.sum()))
+    return np.array(means)
+
+
+@pytest.mark.filterwarnings("ignore:invalid value:RuntimeWarning")
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("n", [3, 40, 316, 3500])
+@pytest.mark.parametrize("sign", [1, -1])
+def test_samples_of_any_size_next_to_each_other(sign, n, method):
+    rng = np.random.default_rng(16)
+    freq = np.geomspace(0.1, 100.0, n)
+    freq_out = np.unique(np.concatenate([freq[:: max(1, n // 60)], np.geomspace(0.05, 200, 40)]))
+    weights = ko.PrecomputedWeights(freq, freq_out=freq_out, method=method)
+    ones = rng.uniform(1, 2, n)
+    parts = np.arange(n) * 3 // n
+    signals = []
+    for sizes in [
+        (1.0, 1e-320, 1.0),
+        (8e307, 1e-300, 0.0),
+        (1e-310, 1.0, 1e-300),
+        (1e-300, 0.0, 1e-300),
+        (0.0, 8e307, 5e-324),
     ]:
-        freq = [1.0, 2.0, 3.0]
-        smoothed = ko.smooth(signal, freq, method="truncated")
-        np.testing.assert_array_equal(smoothed, expected)
-        weights = ko.PrecomputedWeights(freq, method="truncated")
-        np.testing.assert_array_equal(weights.apply(signal), expected)
-    freq = np.linspace(1.0, 50.0, 3000)
-    signal = np.where(freq < 10, 1e-300, 1e308)
-    signal[-1] = np.inf
-    for method in METHODS:
-        weights = ko.PrecomputedWeights(freq, method=method)
-        for smoothed in (ko.smooth(signal, freq, method=method), weights.apply(signal)):
-            if method == "truncated":
-                np.testing.assert_allclose(smoothed[freq < 8], 1e-300, rtol=1e-12)
-                inside = (freq > 12) & (freq < 40)
-                np.testing.assert_allclose(smoothed[inside], 1e308, rtol=1e-12)
-            assert not np.isfinite(smoothed[-1])
+        signals.append(np.round(ones, 1) * np.array(sizes)[parts])
+    for bad in [[np.inf], [np.nan], [-np.inf, np.inf], [np.inf, np.nan]]:
+        signal = ones * np.array([8e307, 1.0, 1e-300])[parts]
+        signal[np.linspace(0, n - 1, len(bad) + 2).astype(int)[1:-1]] = bad
+        signals.append(signal)
+    batch = weights.apply_many(sign * np.array(signals))
+    for signal, row in zip(signals, batch):
+        signal = sign * signal
+        np.testing.assert_array_equal(weights.apply(signal), row)
+        expected = _formula_by_window(signal, freq, freq_out, 40, method)
+        smoothed = ko.smooth(signal, freq, freq_out=freq_out, method=method)
+        for found in (row, smoothed):
+            # A number like 1e-320 only has four digits.
+            atol = 1e-323 if n == 3 else 2e-323
+            np.testing.assert_allclose(found, expected, rtol=1e-9, atol=atol)
+
+
+def test_tiny_samples_at_an_extreme_bandwidth():
+    # Both are at the same distance, and weigh about 1e-200.
+    for signal, mean in [([1e-300, 2e-300], 1.5e-300), ([1e-150, 2e-150], 1.5e-150), ([1, 2], 1.5)]:
+        smoothed = ko.smooth(signal, [0.5, 2.0], 1e50, freq_out=[1.0])
+        np.testing.assert_allclose(smoothed, mean, rtol=1e-14)
+        weights = ko.PrecomputedWeights([0.5, 2.0], 1e50, freq_out=[1.0])
+        np.testing.assert_allclose(weights.apply(signal), mean, rtol=1e-14)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="reads the flags of glibc")
+@pytest.mark.parametrize("method", METHODS)
+def test_nothing_is_divided_by_zero(method):
+    # A process can ask to be stopped by a division by zero, or 0 / 0.
+    libm = ctypes.CDLL(None)
+    if not hasattr(libm, "fetestexcept"):
+        pytest.skip("no glibc")
+    is_x86 = os.uname().machine == "x86_64"
+    invalid, division = (1, 4) if is_x86 else (1, 2)
+    for n in (1, 7, 316, 1200, 5000):
+        for freq in (np.linspace(0.05, 50, n), np.geomspace(0.01, 100, n)):
+            signal = np.arange(n) % 5 * 1.0
+            for freq_out in (freq, np.append(freq, 2 * freq[-1]), np.geomspace(1e-3, 1e3, 2000)):
+                libm.feclearexcept(61 if is_x86 else 31)
+                ko.smooth(signal, freq, freq_out=freq_out, method=method)
+                weights = ko.PrecomputedWeights(freq, freq_out=freq_out, method=method)
+                weights.apply(signal)
+                weights.apply_many(np.tile(signal, (5, 1)), n_cores=1)
+                assert libm.fetestexcept(invalid | division) == 0
 
 
 @pytest.mark.parametrize("fraction, inside", [(1 - 1e-6, True), (1 + 1e-6, False)])
@@ -945,30 +1009,40 @@ def test_a_batch_needs_little_more_memory_than_its_result():
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="sets a limit on Linux")
-def test_a_batch_without_memory_for_it_raises_memory_error():
-    # All outputs but the first need a plan of their own, with its own results.
-    code = """
+@pytest.mark.parametrize(
+    "first, rows, scale, n_cores, spare, fits",
+    [
+        # Each spectrum of five million outputs takes 38.2 MiB. The limit leaves
+        # room for some of what a call needs, but not for the next large part.
+        pytest.param(1.0, 1, 1.0, 1, 20, False, id="the result"),
+        pytest.param(5.0, 1, 1.0, 1, 57, False, id="outputs with empty windows"),
+        pytest.param(5.0, 4, 1.0, None, 172, False, id="the same in threads"),
+        pytest.param(1.0, 1, 1e-200, 1, 57, False, id="a second try with another scale"),
+        pytest.param(1.0, 4, 1.0, None, 153, True, id="only the threads"),
+    ],
+)
+def test_too_little_memory(first, rows, scale, n_cores, spare, fits):
+    code = f"""
         import resource
         import numpy as np
         import fast_konno_ohmachi as ko
 
-        freq_out = np.append(1.0, np.linspace(5, 6, 1_000_000))
-        weights = ko.PrecomputedWeights([1.0, 2.0], freq_out=freq_out, method="truncated")
-        rows = np.ones((4, 2))
+        # The first output has the sample in its window.
+        freq_out = np.append(1.0, np.linspace({first} + 0.01, {first} + 0.1, 5_000_000))
+        weights = ko.PrecomputedWeights([1.0], freq_out=freq_out, method="truncated")
+        signals = np.full(({rows}, 1), {scale})
         with open("/proc/self/statm") as statm:
             used = int(statm.read().split()[0]) * resource.getpagesize()
-        for spare, n_cores in [(10, 1), (45, 1), (45, None)]:
-            # The result takes 31 MiB.
-            limit = used + spare * 2**20
-            resource.setrlimit(resource.RLIMIT_AS, (limit, resource.RLIM_INFINITY))
-            try:
-                weights.apply_many(rows, n_cores=n_cores)
-            except MemoryError as error:
-                assert "could not allocate" in str(error)
-            else:
-                raise AssertionError(spare)
+        resource.setrlimit(resource.RLIMIT_AS, (used + {spare} * 2**20, resource.RLIM_INFINITY))
+        smoothed = None
+        try:
+            smoothed = weights.apply_many(signals, n_cores={n_cores})
+        except MemoryError as error:
+            assert "could not allocate" in str(error)
+        assert (smoothed is not None) == {fits}
         resource.setrlimit(resource.RLIMIT_AS, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
-        np.testing.assert_allclose(weights.apply_many(rows, n_cores=1), 1.0, rtol=1e-14)
+        smoothed = weights.apply_many(signals, n_cores={n_cores})
+        assert abs(smoothed / {scale} - 1).max() < 1e-12
     """
     subprocess.run([sys.executable, "-c", textwrap.dedent(code)], check=True, timeout=60)
 
@@ -1009,6 +1083,11 @@ def test_bad_method_cores_and_shapes_raise():
         weights(signal)
 
 
+# Proxies of different arrays have the same type.
+_ARRAYS = [np.array(2.0), np.array(3.0 + 1.0j).view(type("Kept", (np.ndarray,), {}))]
+REAL_PROXY, COMPLEX_PROXY = map(weakref.proxy, _ARRAYS)
+
+
 def _objects(*items):
     """An array of exactly these objects, whatever NumPy could turn them into."""
     array = np.empty(len(items), dtype=object)
@@ -1034,6 +1113,7 @@ def _objects(*items):
         _objects(1.0, np.datetime64(2, "s"), 3.0),
         _objects(np.int64(1), np.timedelta64(2, "s"), np.int64(3)),
         _objects(1.0, 2.0, [3.0]),
+        _objects(1.0, REAL_PROXY, COMPLEX_PROXY),
     ],
 )
 def test_other_types_than_real_numbers_raise_type_error(values):
@@ -1052,7 +1132,7 @@ def test_other_types_than_real_numbers_raise_type_error(values):
 
 
 def test_objects_that_are_real_numbers_are_accepted():
-    numbers = [2, 2.5, np.float32(3), np.uint8(4), Fraction(9, 2), Decimal("4.75"), np.array(5)]
+    numbers = [REAL_PROXY, 2.5, np.float32(3), np.uint8(4), Fraction(9, 2), Decimal("4.75"), np.array(5)]
     values = _objects(True, *numbers)
     plain = values.astype(np.float64)
     np.testing.assert_array_equal(ko.smooth(_objects(np.bool_(1), *numbers), plain), ko.smooth(plain, plain))

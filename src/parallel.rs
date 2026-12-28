@@ -4,8 +4,10 @@
 //! so results are the same bits for any `n_cores`.
 
 use std::sync::Mutex;
+use std::thread::Builder;
 
-/// Runs `work` on every task. Threads take the next task as they free up.
+/// Runs `work` on every task. Threads take the next task as they free up. If the
+/// system has no thread left, those that did start do it all.
 pub fn for_each<T: Send>(workers: usize, tasks: Vec<T>, work: impl Fn(T) + Sync) {
     let workers = workers.min(tasks.len());
     if workers <= 1 {
@@ -24,7 +26,9 @@ pub fn for_each<T: Send>(workers: usize, tasks: Vec<T>, work: impl Fn(T) + Sync)
     };
     std::thread::scope(|scope| {
         for _ in 1..workers {
-            scope.spawn(drain);
+            if Builder::new().spawn_scoped(scope, drain).is_err() {
+                break;
+            }
         }
         drain();
     });

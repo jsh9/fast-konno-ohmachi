@@ -27,6 +27,7 @@
 use std::cell::Cell;
 
 use crate::cells::{ends, log_ratio, Axis, Cells};
+use crate::kernel::divisor;
 use crate::parallel::{for_each, split_lengths};
 use crate::simd::{multiversion, Isa, Simd};
 use crate::tables::{COSINES, COSINE_FREQ, COSINE_WEIGHT};
@@ -307,8 +308,9 @@ impl Sliding {
         workers: usize,
     ) -> Vec<(usize, usize, usize)> {
         let sums = self.sums::<1, 2>(sweep_weighted, freq_in, freq_out, [signal], workers);
-        for (value, [total, weight]) in out.iter_mut().zip(&sums) {
-            *value = total / weight;
+        for (value, &[total, weight]) in out.iter_mut().zip(&sums) {
+            // An empty window has no weight.
+            *value = total / divisor(weight);
         }
         self.thin(sums.iter().map(|&[_, weight]| weight))
     }
@@ -720,7 +722,7 @@ mod tests {
                     for (c, &fc) in freq_out.iter().enumerate() {
                         let (from, to) = (plan.low[c], plan.high[c]);
                         if from == to {
-                            assert!(out[c].is_nan());
+                            assert_eq!(out[c], 0.0);
                             continue;
                         }
                         let [total, weight] = positions.sum(Window::Cut, fc, &signals[0], from, to);
