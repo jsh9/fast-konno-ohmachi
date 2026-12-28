@@ -2,7 +2,6 @@ from typing import Literal, final
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
-from typing_extensions import Self
 
 __all__ = ["PrecomputedWeights", "__version__", "smooth"]
 
@@ -27,7 +26,7 @@ class PrecomputedWeights:
         *,
         freq_out: ArrayLike | None = None,
         method: Literal["exact", "truncated"] = "exact",
-    ) -> Self: ...
+    ) -> PrecomputedWeights: ...
     @property
     def freq_in(self) -> NDArray[np.float64]: ...
     @property

@@ -315,17 +315,26 @@ impl Sliding {
         self.thin(sums.iter().map(|&[_, weight]| weight))
     }
 
-    /// Outputs `(c, low, high)` that only see a few samples near the ends of
-    /// their window. The weights there are as small as 5e-6, and the error of
-    /// the cosines, near 1e-12, is no longer small beside their sum. Those
-    /// outputs need direct sums. Empty windows are not among them.
+    /// The samples in the window of output `c`.
+    pub fn window(&self, c: usize) -> (usize, usize) {
+        (self.low[c], self.high[c])
+    }
+
+    /// Outputs `(c, low, high)` that only see samples near the ends of their
+    /// window. The weights there are as small as 5e-6, and the error of the
+    /// cosines, near 1e-12 for every sample, is no longer small beside them.
+    /// Those outputs need direct sums. Empty windows are not among them.
     pub fn thin(&self, weights: impl Iterator<Item = f64>) -> Vec<(usize, usize, usize)> {
+        /// Least sum of weights, and least mean of them.
         const THIN: f64 = 0.1;
+        const THIN_MEAN: f64 = 0.002;
         let windows = self.low.iter().zip(&self.high);
         weights
             .zip(windows)
             .enumerate()
-            .filter(|(_, (weight, (low, high)))| *weight < THIN && low < high)
+            .filter(|(_, (weight, (low, high)))| {
+                *weight < f64::max(THIN, THIN_MEAN * (*high - *low) as f64) && low < high
+            })
             .map(|(c, (_, (&low, &high)))| (c, low, high))
             .collect()
     }
@@ -728,7 +737,8 @@ mod tests {
                         let [total, weight] = positions.sum(Window::Cut, fc, &signals[0], from, to);
                         let expected = total / weight;
                         let is_thin = thin.iter().any(|&(output, _, _)| output == c);
-                        assert_eq!(is_thin, weight < 0.1);
+                        let mean = weight / (to - from) as f64;
+                        assert_eq!(is_thin, weight < 0.1 || mean < 0.002);
                         let error = (out[c] / expected - 1.0).abs();
                         assert!(
                             is_thin || error < 1e-10,

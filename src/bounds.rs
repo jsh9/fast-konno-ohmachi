@@ -27,29 +27,103 @@ const TINY: f64 = power_of_two(-600);
 /// Sums of samples below this size do not overflow.
 const HUGE: f64 = power_of_two(900);
 
+/// Which samples the outputs see.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    /// The samples from the first one that any output sees to the last one.
+    pub range: (usize, usize),
+    /// The samples that an output sees, ascending from one output to the next
+    /// except for outputs that see all samples. Without it, every output does.
+    pub window: Option<&'a dyn Fn(usize) -> (usize, usize)>,
+}
+
 /// Corrects `out`, the smooth of `signal`, where it needs that. `smooth` computes
-/// the smooth of another signal at the same outputs. `everywhere` says that every
-/// output sees every sample.
+/// the smooth of another signal at the same outputs.
 pub fn settle(
     isa: Isa,
     signal: &[f64],
     out: &mut [f64],
-    everywhere: bool,
+    view: View<'_>,
     smooth: impl Fn(&[f64], &mut [f64]) -> Result<(), KernelError>,
 ) -> Result<(), KernelError> {
     let seen = look(isa, out);
     // Where every output sees every sample, one that is not tiny is enough to
     // show that some sample is not.
-    let tiny = seen.tiny && !(everywhere && are_not_tiny(out));
-    // NaN needs no help to reach every output that sees it.
-    if !seen.finite && has_huge(signal) || tiny && has_tiny(signal) {
-        return smooth_by_size(isa, signal, out, everywhere, smooth);
+    let tiny = seen.tiny && (view.window.is_some() || !are_not_tiny(out));
+    let within = &signal[view.range.0..view.range.1];
+    let sizes = if seen.finite {
+        Sizes::default()
+    } else {
+        Sizes::of(within)
+    };
+    // NaN and infinity reach the outputs that see them, but infinity can become
+    // NaN on the way.
+    let everywhere_bad = view.window.is_none() && (sizes.nan || sizes.infinite);
+    if (sizes.huge || tiny && has_tiny(within)) && !everywhere_bad {
+        smooth_by_size(isa, signal, out, view, smooth)?;
+        mark_bad(signal, out, view);
+        return Ok(());
     }
-    if seen.negative && !has_negative(signal) {
-        let low = signal.iter().fold(f64::INFINITY, |a, &b| a.min(b));
+    // Plain sums get infinities right. The fast methods turn them into NaN, or
+    // maybe into the wrong one.
+    let is_wrong = |v: &f64| v.is_nan() || *v == -sizes.infinity;
+    if sizes.infinite && out.iter().any(is_wrong) {
+        mark_bad(signal, out, view);
+    }
+    if seen.negative && !has_negative(within) {
+        let low = within.iter().fold(f64::INFINITY, |a, &b| a.min(b));
         clamp(isa, out, low, f64::INFINITY);
     }
     Ok(())
+}
+
+/// Calls `each` for every output with the number of samples of each class that it
+/// sees. Takes time for every sample and every output, but not for every pair.
+fn count_seen<const CLASSES: usize>(
+    signal: &[f64],
+    outputs: usize,
+    view: View<'_>,
+    class: impl Fn(f64) -> Option<usize>,
+    mut each: impl FnMut(usize, [usize; CLASSES]),
+) {
+    let all = (0, signal.len());
+    let mut total = [0; CLASSES];
+    for class in signal.iter().filter_map(|&v| class(v)) {
+        total[class] += 1;
+    }
+    let (mut from, mut to) = (0, 0);
+    let mut counts = [0; CLASSES];
+    for c in 0..outputs {
+        let window = view.window.map_or(all, |window| window(c));
+        if window == all {
+            each(c, total);
+            continue;
+        }
+        for class in signal[to..window.1].iter().filter_map(|&v| class(v)) {
+            counts[class] += 1;
+        }
+        for class in signal[from..window.0].iter().filter_map(|&v| class(v)) {
+            counts[class] -= 1;
+        }
+        (from, to) = window;
+        each(c, counts);
+    }
+}
+
+/// Sets the outputs that see samples that are not finite: to infinity, or to NaN
+/// if one of them is or if there are infinities of either sign.
+fn mark_bad(signal: &[f64], out: &mut [f64], view: View<'_>) {
+    let class = |v: f64| match v {
+        f64::INFINITY => Some(0),
+        f64::NEG_INFINITY => Some(1),
+        v => v.is_nan().then_some(2),
+    };
+    count_seen(signal, out.len(), view, class, |c, counts| match counts {
+        [0, 0, 0] => {}
+        [_, 0, 0] => out[c] = f64::INFINITY,
+        [0, _, 0] => out[c] = f64::NEG_INFINITY,
+        _ => out[c] = f64::NAN,
+    });
 }
 
 /// A power of two that brings numbers of one size to about [`HUGE`]. There,
@@ -78,61 +152,48 @@ impl Scale {
     }
 }
 
-/// The smooth of a signal of any numbers, with several calls to `smooth`.
+/// The smooth of the finite samples of a signal, whatever their sizes. The others
+/// count as zero.
 #[cold]
 fn smooth_by_size(
     isa: Isa,
     signal: &[f64],
     out: &mut [f64],
-    everywhere: bool,
+    view: View<'_>,
     smooth: impl Fn(&[f64], &mut [f64]) -> Result<(), KernelError>,
 ) -> Result<(), KernelError> {
-    let bad = signal.iter().filter(|v| !v.is_finite());
-    if everywhere && bad.clone().next().is_some() {
-        // Infinity, or NaN if there is one or if there are infinities of either
-        // sign.
-        out.fill(bad.sum());
-        return Ok(());
-    }
-    let mut part = zeros(signal.len())?;
-    let mut found = zeros(out.len())?;
-    let mut smooth_part = |of: &dyn Fn(f64) -> f64, out: &mut [f64]| {
-        for (value, &sample) in part.iter_mut().zip(signal) {
-            *value = of(sample);
-        }
-        smooth(&part, out)
-    };
-    // The largest sample that is smaller than `limit`.
-    let peak_below = |limit: f64| {
+    let mut scaled = zeros(signal.len())?;
+    // Smooths the samples smaller than `limit`, and returns the largest of them.
+    let mut smooth_below = |limit: f64, out: &mut [f64]| {
         let sizes = signal.iter().map(|v| v.abs()).filter(|&v| v < limit);
-        sizes.fold(0.0, f64::max)
+        let peak = sizes.fold(0.0, f64::max);
+        if peak > 0.0 {
+            let scale = Scale::of(peak);
+            for (scaled, &v) in scaled.iter_mut().zip(signal) {
+                *scaled = if v.abs() < limit { scale.apply(v) } else { 0.0 };
+            }
+            smooth(&scaled, out)?;
+            out.iter_mut().for_each(|value| *value = scale.undo(*value));
+        } else {
+            out.fill(0.0);
+        }
+        Ok(peak)
     };
-    let below = |limit: f64, value: f64| if value.abs() < limit { value } else { 0.0 };
-
-    // All finite samples, scaled by the largest one.
-    let peak = peak_below(f64::INFINITY);
-    let scale = Scale::of(peak.max(f64::from_bits(1)));
-    smooth_part(&|v| scale.apply(below(f64::INFINITY, v)), out)?;
-    out.iter_mut().for_each(|value| *value = scale.undo(*value));
+    let peak = smooth_below(f64::INFINITY, out)?;
 
     // Samples that are too small for that scale only matter to an output that
     // sees no larger one. No sample is too small for a scale of their own.
     let limit = peak * power_of_two(-750) * power_of_two(-750);
-    let peak = peak_below(limit);
-    if peak > 0.0 && !everywhere {
-        smooth_part(&|v| f64::from(v.abs() >= limit), &mut found)?;
-        for (value, &larger) in out.iter_mut().zip(&found) {
-            if larger == 0.0 {
-                *value = f64::NAN;
+    let is_small = |v: &f64| *v != 0.0 && v.abs() < limit;
+    if view.window.is_some() && signal.iter().any(is_small) {
+        let mut small = zeros(out.len())?;
+        smooth_below(limit, &mut small)?;
+        let is_larger = |v: f64| (v.abs() >= limit && v.is_finite()).then_some(0);
+        count_seen(signal, out.len(), view, is_larger, |c, [larger]| {
+            if larger == 0 {
+                out[c] = small[c];
             }
-        }
-        let scale = Scale::of(peak);
-        smooth_part(&|v| scale.apply(below(limit, v)), &mut found)?;
-        for (value, &small) in out.iter_mut().zip(&found) {
-            if value.is_nan() {
-                *value = scale.undo(small);
-            }
-        }
+        });
     }
 
     let finite = signal.iter().filter(|v| v.is_finite());
@@ -140,18 +201,6 @@ fn smooth_by_size(
     let high = finite.fold(f64::NEG_INFINITY, |a, &b| a.max(b));
     if low <= high {
         clamp(isa, out, low, high);
-    }
-
-    for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
-        let is_bad = |v: f64| v == bad || v.is_nan() && bad.is_nan();
-        if signal.iter().any(|&v| is_bad(v)) {
-            smooth_part(&|v| f64::from(is_bad(v)), &mut found)?;
-            for (value, &weight) in out.iter_mut().zip(&found) {
-                if weight != 0.0 {
-                    *value += bad;
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -161,9 +210,31 @@ pub fn are_not_tiny(values: &[f64]) -> bool {
     values.iter().any(|v| v.abs() >= TINY)
 }
 
-/// Whether some value is huge or infinite.
-fn has_huge(values: &[f64]) -> bool {
-    values.iter().fold(false, |any, v| any | (v.abs() >= HUGE))
+/// Samples that can spoil a sum, by kind.
+#[derive(Clone, Copy, Debug, Default)]
+struct Sizes {
+    /// Some value is finite, but not below [`HUGE`].
+    huge: bool,
+    infinite: bool,
+    nan: bool,
+    /// Sum of the infinite values: NaN if there are some of either sign.
+    infinity: f64,
+}
+
+impl Sizes {
+    fn of(values: &[f64]) -> Self {
+        let mut sizes = Sizes::default();
+        for v in values {
+            let size = v.abs();
+            sizes.huge |= (HUGE..f64::INFINITY).contains(&size);
+            sizes.infinite |= size == f64::INFINITY;
+            sizes.nan |= v.is_nan();
+        }
+        if sizes.infinite {
+            sizes.infinity = values.iter().filter(|v| v.is_infinite()).sum();
+        }
+        sizes
+    }
 }
 
 /// Whether some value is tiny, but not zero.
@@ -338,6 +409,15 @@ mod tests {
         Ok(())
     }
 
+    const NEIGHBORS: View<'static> = View {
+        range: (0, 5),
+        window: Some(&|c| (c.saturating_sub(1), 5.min(c + 2))),
+    };
+    const EVERYTHING: View<'static> = View {
+        range: (0, 2),
+        window: None,
+    };
+
     #[test]
     fn every_size_of_samples_has_a_mean() {
         const M: f64 = f64::MAX;
@@ -379,7 +459,8 @@ mod tests {
                 let signal = signal.map(|v| sign * v);
                 let mut out = [0.0; 5];
                 mean_of_neighbors(&signal, &mut out).unwrap();
-                settle(Isa::detect(), &signal, &mut out, false, mean_of_neighbors).unwrap();
+                let isa = Isa::detect();
+                settle(isa, &signal, &mut out, NEIGHBORS, mean_of_neighbors).unwrap();
                 for (found, expected) in out.into_iter().zip(expected) {
                     let expected = sign * expected;
                     let close = (found / expected - 1.0).abs() < 1e-3;
@@ -391,20 +472,95 @@ mod tests {
     }
 
     #[test]
-    fn a_bad_sample_that_every_output_sees() {
+    fn bad_samples_reach_who_sees_them() {
+        const INF: f64 = f64::INFINITY;
+        const NAN: f64 = f64::NAN;
+        let isa = Isa::detect();
         let fail = |_: &[f64], _: &mut [f64]| panic!("not needed");
+        let same = |found: &[f64], expected: &[f64]| {
+            let mut pairs = found.iter().zip(expected);
+            assert!(
+                pairs.all(|(a, b)| a == b || a.is_nan() && b.is_nan()),
+                "{found:?} {expected:?}"
+            );
+        };
         for (signal, expected) in [
-            ([1.0, f64::INFINITY, 1.0], f64::INFINITY),
-            ([1.0, f64::NEG_INFINITY, 1.0], f64::NEG_INFINITY),
-            ([f64::NEG_INFINITY, f64::INFINITY, 1.0], f64::NAN),
-            ([1.0, f64::INFINITY, f64::NAN], f64::NAN),
+            ([1.0, INF], INF),
+            ([-INF, 1.0], -INF),
+            ([-INF, INF], NAN),
+            ([INF, NAN], NAN),
+            ([f64::MAX, INF], INF),
         ] {
-            let mut out = [f64::NAN, 1.0];
-            settle(Isa::detect(), &signal, &mut out, true, fail).unwrap();
-            assert!(out
-                .iter()
-                .all(|v| v.to_bits() == expected.to_bits() || v.is_nan() && expected.is_nan()));
+            let mut out = [NAN; 3];
+            settle(isa, &signal, &mut out, EVERYTHING, fail).unwrap();
+            same(&out, &[expected; 3]);
         }
+        // Windows with gaps between them, and in their midst outputs that see
+        // everything.
+        let windows = [
+            (0, 1),
+            (0, 2),
+            (0, 6),
+            (1, 2),
+            (3, 5),
+            (0, 6),
+            (4, 6),
+            (5, 6),
+        ];
+        let window = |c: usize| windows[c];
+        let view = View {
+            range: (0, 6),
+            window: Some(&window),
+        };
+        for (signal, expected) in [
+            (
+                [1.0, INF, 1.0, 1.0, 1.0, 1.0],
+                [2.0, INF, INF, INF, 2.0, INF, 2.0, 2.0],
+            ),
+            (
+                [-INF, 1.0, INF, 1.0, 1.0, INF],
+                [-INF, -INF, NAN, 2.0, 2.0, NAN, INF, INF],
+            ),
+            (
+                [INF, INF, INF, INF, NAN, INF],
+                [INF, INF, NAN, INF, NAN, NAN, NAN, INF],
+            ),
+        ] {
+            let mut out = [2.0; 8];
+            out[2] = NAN;
+            settle(isa, &signal, &mut out, view, fail).unwrap();
+            same(&out, &expected);
+        }
+        // An infinite sample next to a result that rounding made negative.
+        let mut out = [NAN, NAN, -1e-20, 2.0, 2.0];
+        settle(isa, &[INF, 2.0, 2.0, 2.0, 2.0], &mut out, NEIGHBORS, fail).unwrap();
+        assert_eq!(out, [INF, INF, 2.0, 2.0, 2.0]);
+        // An infinite sample next to one that needs another scale.
+        let signal = [INF, 1.0, 1.0, f64::MAX, f64::MAX];
+        let mut out = [NAN, NAN, INF, INF, INF];
+        settle(isa, &signal, &mut out, NEIGHBORS, mean_of_neighbors).unwrap();
+        assert_eq!(out[..2], [INF; 2]);
+        assert!(out[2..].iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn samples_that_nobody_sees_do_not_matter() {
+        let isa = Isa::detect();
+        let fail = |_: &[f64], _: &mut [f64]| panic!("not needed");
+        let view = View {
+            range: (1, 3),
+            ..NEIGHBORS
+        };
+        let mut out = [0.0, -1e-20];
+        settle(
+            isa,
+            &[-1e-300, 0.0, 2.0, 1e-300, -1.0],
+            &mut out,
+            view,
+            fail,
+        )
+        .unwrap();
+        assert_eq!(out, [0.0, 0.0]);
     }
 
     #[test]
@@ -420,14 +576,18 @@ mod tests {
             ([f64::NAN, 1.0], [-1e-20, 1.0], [1.0, 1.0]),
         ] {
             let mut out = out;
-            settle(isa, &signal, &mut out, false, fail).unwrap();
+            let view = View {
+                range: (0, 2),
+                ..NEIGHBORS
+            };
+            settle(isa, &signal, &mut out, view, fail).unwrap();
             assert_eq!(out, expected);
         }
         let mut out = [f64::NAN, 3.0];
-        settle(isa, &[f64::NAN, 3.0], &mut out, false, fail).unwrap();
+        settle(isa, &[f64::NAN, 3.0], &mut out, EVERYTHING, fail).unwrap();
         assert!(out[0].is_nan() && out[1] == 3.0);
         // Tiny samples next to a larger one do not matter to who sees both.
-        settle(isa, &[1.0, 1e-300], &mut [0.5, 1e-200], true, fail).unwrap();
+        settle(isa, &[1.0, 1e-300], &mut [0.5, 1e-200], EVERYTHING, fail).unwrap();
         assert!(are_moderate(&[0.0, -1e300]));
         for bad in [f64::NAN, f64::INFINITY, -1e302] {
             assert!(!are_moderate(&[0.0, bad, 1.0]));

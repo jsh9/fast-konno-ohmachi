@@ -84,8 +84,9 @@ fn check_objects(array: &Bound<'_, PyAny>) -> PyResult<()> {
     let real = (numbers.getattr("Real")?, decimal, numpy.getattr("bool_")?).into_pyobject(py)?;
     // To NumPy, a time difference is an integer.
     let duration = numpy.getattr("timedelta64")?;
-    // Other classes seen so far whose instances are all real numbers.
-    let mut known: Vec<Bound<'_, PyType>> = Vec::new();
+    // Other classes seen so far, and whether all of their instances are real
+    // numbers. If not, every one has to be asked.
+    let mut known: Vec<(Bound<'_, PyType>, bool)> = Vec::new();
     for item in array.getattr("flat")?.try_iter()? {
         let item = item?;
         if item.is_exact_instance_of::<PyFloat>()
@@ -95,11 +96,15 @@ fn check_objects(array: &Bound<'_, PyAny>) -> PyResult<()> {
             continue;
         }
         let class = item.get_type();
-        if known.iter().any(|known| known.is(&class)) {
-            continue;
-        }
-        if class.is_subclass(&real)? && !class.is_subclass(&duration)? {
-            known.push(class);
+        let all_real = match known.iter().find(|(known, _)| known.is(&class)) {
+            Some(&(_, all_real)) => all_real,
+            None => {
+                let all_real = class.is_subclass(&real)? && !class.is_subclass(&duration)?;
+                known.push((class, all_real));
+                all_real
+            }
+        };
+        if all_real {
             continue;
         }
         // An array without dimensions, or a proxy of one, says what it holds, but
@@ -110,6 +115,7 @@ fn check_objects(array: &Bound<'_, PyAny>) -> PyResult<()> {
         match kind {
             Ok('b' | 'i' | 'u' | 'f') => {}
             Ok('c') => return Err(complex_error()),
+            Err(_) if item.is_instance(&real)? => {}
             Err(_) if item.is_instance(&numbers.getattr("Complex")?)? => {
                 return Err(complex_error());
             }

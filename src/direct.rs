@@ -161,22 +161,23 @@ multiversion! {
 /// `(sin(t) / t)^4`.
 #[inline(always)]
 unsafe fn weight<S: Simd, const CUT: bool>(t: S::V) -> S::V {
-    let sinc = if CUT {
-        sinc::<S>(t, SINC.len())
-    } else {
-        // sin(t)^4 has period pi: reduce t to r in [-pi/2, pi/2], and
-        // sin(t) / t = sin(r) / r * r / t up to the sign.
-        let turns = S::round(S::mul(t, S::splat(std::f64::consts::FRAC_1_PI)));
-        let r = S::neg_mul_add(turns, S::splat(std::f64::consts::PI), t);
-        // The part of pi that float64 rounds off.
-        let r = S::neg_mul_add(turns, S::splat(1.224_646_799_147_353_2e-16), r);
-        // Without turns, r is t and the ratio is one, also where both are zero.
-        // With turns, t is far too large for the nudge to change it.
-        let nudge = S::splat(1.234_567_89e-300);
-        let ratio = S::div(S::add(r, nudge), S::add(t, nudge));
-        S::mul(sinc::<S>(r, REDUCED_TERMS), ratio)
-    };
-    let square = S::mul(sinc, sinc);
+    if CUT {
+        let sinc = sinc::<S>(t, SINC.len());
+        let square = S::mul(sinc, sinc);
+        return S::mul(square, square);
+    }
+    // sin(t)^4 has period pi: reduce t to r in [-pi/2, pi/2], and
+    // sin(t) / t = sin(r) / r * r / t up to the sign.
+    let turns = S::round(S::mul(t, S::splat(std::f64::consts::FRAC_1_PI)));
+    let r = S::neg_mul_add(turns, S::splat(std::f64::consts::PI), t);
+    // The part of pi that float64 rounds off.
+    let r = S::neg_mul_add(turns, S::splat(1.224_646_799_147_353_2e-16), r);
+    // Without turns, r is t and the ratio is one, also where the squares are
+    // zero. With turns, t is far too large for the nudge to change it.
+    let nudge = S::splat(1e-300);
+    let ratio = S::div(S::mul_add(r, r, nudge), S::mul_add(t, t, nudge));
+    let sinc = sinc::<S>(r, REDUCED_TERMS);
+    let square = S::mul(S::mul(sinc, sinc), ratio);
     S::mul(square, square)
 }
 
@@ -275,7 +276,7 @@ mod tests {
                 let x: Vec<f64> = (0..103)
                     .map(|i| reach * (f64::from(i) / 51.0 - 1.0))
                     .collect();
-                for y in [0.0, x[17], 1e-9, 1e-160] {
+                for y in [0.0, x[17], 1e-9, 1e-150, -1e-150, 1e-160, 1e-300, 5e-324] {
                     let mut weights = vec![0.0; x.len()];
                     let signal: Vec<f64> = (0..103).map(|i| f64::from(i % 7) - 2.0).collect();
                     let sums = match window {

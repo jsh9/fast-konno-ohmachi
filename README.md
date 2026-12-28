@@ -107,7 +107,7 @@ The window of Konno and Ohmachi (1998) extends over all frequencies. Some progra
 smoothed = ko.smooth(spectrum, freq, bandwidth=40, method="truncated")
 ```
 
-hvsrpy, and pykooh with `simplified=True`, use this window as well. They differ where it contains few or no points of the spectrum, for example at low frequencies: pykooh returns NaN if the weights add up to 0.3 or less, and hvsrpy returns 0 if the window is empty. This library uses the full window if the truncated one is empty, so every output has a value. If a frequency lies exactly on the edge of the window, which can happen with logarithmic spacing, this library includes it. In the others, rounding decides, and the results can differ by about 1e-6. It is slower than the default, `method="exact"`, on all but short spectra.
+hvsrpy, and pykooh with `simplified=True`, use this window as well. They differ where it contains few or no points of the spectrum, for example at low frequencies: pykooh returns NaN if the weights add up to 0.3 or less, and hvsrpy returns 0 if the window is empty. This library uses the full window if the truncated one is empty, so every output has a value. If a frequency lies on the edge of the window to within a relative difference of 1e-14, which can happen with logarithmic spacing, this library includes it. In the others, rounding decides, and the results can differ by about 1e-6. It is slower than the default, `method="exact"`, on all but short spectra.
 
 ### 3.5. Use several CPU cores
 

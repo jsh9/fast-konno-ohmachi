@@ -10,12 +10,13 @@
 //! the cut one). The estimates in [`cost`] pick the cheaper.
 
 use std::alloc::{alloc_zeroed, Layout};
+use std::cell::OnceCell;
 use std::mem::take;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::bounds::settle;
+use crate::bounds::{settle, View};
 use crate::cells::{cell_count, Cells};
 use crate::direct::{dot, is_long, Positions, Window};
 use crate::grid::Grid;
@@ -273,6 +274,18 @@ struct Windows {
     pairs: f64,
     /// Outputs with no sample in their window.
     empty: Vec<usize>,
+    /// The samples from the first one that any output sees to the last one.
+    range: (usize, usize),
+}
+
+/// The samples that an output with the window `low..high` sees: all `samples` of
+/// them if it is empty.
+fn seen(low: usize, high: usize, samples: usize) -> (usize, usize) {
+    if low < high {
+        (low, high)
+    } else {
+        (0, samples)
+    }
 }
 
 impl<'a> Problem<'a> {
@@ -387,9 +400,16 @@ impl<'a> Problem<'a> {
         let excess = f64::min(1e-14, 1e-9 * LN_10 / self.bandwidth);
         let reach = 3.0 * LN_10 / self.bandwidth + excess;
         let (low, high) = windows(self.freq_in, self.freq_out, reach);
+        let empty: Vec<usize> = (0..low.len()).filter(|&c| low[c] == high[c]).collect();
+        let range = if empty.is_empty() {
+            (low[0], high[high.len() - 1])
+        } else {
+            (0, self.freq_in.len())
+        };
         Windows {
             pairs: low.iter().zip(&high).map(|(a, b)| b - a).sum::<usize>() as f64,
-            empty: (0..low.len()).filter(|&c| low[c] == high[c]).collect(),
+            empty,
+            range,
             low,
             high,
         }
@@ -468,7 +488,13 @@ impl<'a> Problem<'a> {
         Ok(())
     }
 
-    fn smooth_cut(&self, signal: &[f64], out: &mut [f64], cores: Cores) -> Result<(), KernelError> {
+    /// Returns the range of samples that the outputs see.
+    fn smooth_cut(
+        &self,
+        signal: &[f64],
+        out: &mut [f64],
+        cores: Cores,
+    ) -> Result<(usize, usize), KernelError> {
         let mut windows = self.windows();
         let direct_time = self.direct_time(windows.pairs, cost::DIRECT_CUT_PAIR);
         match self.sliding(&mut windows, direct_time) {
@@ -488,7 +514,8 @@ impl<'a> Problem<'a> {
                 self.direct(Window::Cut, outputs, signal, out, workers)?;
             }
         }
-        self.smooth_some(windows.empty, signal, out, cores, Route::Fft)
+        self.smooth_some(windows.empty, signal, out, cores, Route::Fft)?;
+        Ok(windows.range)
     }
 }
 
@@ -510,15 +537,38 @@ pub fn smooth_signal(
         )));
     }
     let mut out = zeros(freq_out.len())?;
-    let smooth = |signal: &[f64], out: &mut [f64]| match method {
-        Method::Exact => problem.smooth_exact(signal, out, cores, Route::Fft),
-        Method::Truncated => problem.smooth_cut(signal, out, cores).map(|()| false),
-    };
-    if !smooth(signal, &mut out)? {
-        let everywhere = method == Method::Exact;
-        settle(problem.isa, signal, &mut out, everywhere, |signal, out| {
-            smooth(signal, out).map(drop)
-        })?;
+    let isa = problem.isa;
+    match method {
+        Method::Exact => {
+            let smooth = |signal: &[f64], out: &mut [f64]| {
+                problem.smooth_exact(signal, out, cores, Route::Fft)
+            };
+            if !smooth(signal, &mut out)? {
+                let view = View {
+                    range: (0, freq_in.len()),
+                    window: None,
+                };
+                settle(isa, signal, &mut out, view, |signal, out| {
+                    smooth(signal, out).map(drop)
+                })?;
+            }
+        }
+        Method::Truncated => {
+            let range = problem.smooth_cut(signal, &mut out, cores)?;
+            // Hardly any signal needs them again.
+            let windows = OnceCell::new();
+            let window = |c: usize| {
+                let Windows { low, high, .. } = windows.get_or_init(|| problem.windows());
+                seen(low[c], high[c], freq_in.len())
+            };
+            let view = View {
+                range,
+                window: Some(&window),
+            };
+            settle(isa, signal, &mut out, view, |signal, out| {
+                problem.smooth_cut(signal, out, cores).map(drop)
+            })?;
+        }
     }
     Ok(out)
 }
@@ -676,6 +726,8 @@ pub struct Plan {
     kind: Kind,
     /// Outputs that `kind` cannot do, or not accurately, with plans for them.
     patches: Vec<(Vec<usize>, Plan)>,
+    /// The samples from the first one that any output sees to the last one.
+    range: (usize, usize),
     /// Estimated time per signal, in nanoseconds.
     time: f64,
     isa: Isa,
@@ -752,6 +804,7 @@ impl Plan {
         let problem = Problem::new(&freq_in, &freq_out, bandwidth);
         // Outputs left to another plan: which, by what method and route.
         let mut left: Vec<(Vec<usize>, Method, Route)> = Vec::new();
+        let mut range = (0, freq_in.len());
         // No estimate is below zero, so that rival is faster than anything.
         let favor = match route {
             Route::Pairs => 0.0,
@@ -778,6 +831,7 @@ impl Plan {
             }
             Method::Truncated => {
                 let mut windows = problem.windows();
+                range = windows.range;
                 let pairs = windows.pairs;
                 let pair_time = problem.planned_time(pairs, cost::DIRECT_CUT_PAIR, *room);
                 left.push((take(&mut windows.empty), Method::Exact, Route::Fft));
@@ -822,6 +876,7 @@ impl Plan {
             method,
             kind,
             patches,
+            range,
             time,
             isa,
         })
@@ -879,6 +934,20 @@ impl Plan {
         failed.into_inner().map_or(Ok(flat), Err)
     }
 
+    /// The samples that output `c` sees.
+    fn window(&self, c: usize) -> (usize, usize) {
+        let (low, high) = match &self.kind {
+            Kind::Grid(..) => (0, 0),
+            Kind::Sliding(sliding, _) => sliding.window(c),
+            Kind::Stored(rows) => (rows.low[c], rows.low[c] + rows.start[c + 1] - rows.start[c]),
+            Kind::Direct(direct) => match direct.outputs.binary_search_by_key(&c, |o| o.0) {
+                Ok(at) => (direct.outputs[at].1, direct.outputs[at].2),
+                Err(_) => (0, 0),
+            },
+        };
+        seen(low, high, self.freq_in.len())
+    }
+
     /// `out` gets one row of outputs for every row of samples in `signals`.
     fn apply_rows(
         &self,
@@ -893,8 +962,15 @@ impl Plan {
             let settled = self.apply_few(signals, out, workers)?;
             let rows = signals.chunks(n_in).zip(out.chunks_mut(n_out));
             for ((signal, out), _) in rows.zip(settled).filter(|(_, settled)| !settled) {
-                let everywhere = self.method == Method::Exact;
-                settle(self.isa, signal, out, everywhere, |signal, out| {
+                let window = |c| self.window(c);
+                let view = View {
+                    range: self.range,
+                    window: match self.method {
+                        Method::Exact => None,
+                        Method::Truncated => Some(&window),
+                    },
+                };
+                settle(self.isa, signal, out, view, |signal, out| {
                     self.apply_few(signal, out, workers).map(drop)
                 })?;
             }
