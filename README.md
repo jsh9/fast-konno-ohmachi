@@ -5,17 +5,17 @@ A Python library for the spectral smoothing of [Konno and Ohmachi (1998)](https:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/benchmark-dark.svg">
-    <img alt="Bar chart of the time to smooth a 15,000-point spectrum. Linux: fast-konno-ohmachi 0.0000836 s, konnoohmachi 4.48 s, pykooh 6.63 s, obspy 19.7 s. Windows: fast-konno-ohmachi 0.000106 s, konnoohmachi 3.21 s, pykooh 5.25 s, obspy 8.52 s. macOS: fast-konno-ohmachi 0.000100 s, konnoohmachi 3.16 s, pykooh 2.42 s, obspy 3.72 s." src="https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/benchmark-light.svg">
+    <img alt="Bar chart of the time to smooth a 15,000-point spectrum. Linux: fast-konno-ohmachi 0.0000836 s, konnoohmachi 4.48 s, pykooh 6.63 s, obspy 19.7 s. Windows: fast-konno-ohmachi 0.000106 s, konnoohmachi 3.21 s, pykooh 5.25 s, obspy 8.52 s. macOS: fast-konno-ohmachi 0.000100 s, konnoohmachi 3.16 s, pykooh 2.42 s, obspy 3.72 s. With the truncated window, on another Linux computer: fast-konno-ohmachi 0.000422 s, ko-smooth 1.06 s, pykooh 1.08 s, hvsrpy 2.66 s." src="https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/benchmark-light.svg">
   </picture>
 </p>
 
 <p align="center">
-  <i>Smoothing a 15,000-point spectrum on one CPU core.</i>
+  <i>Smoothing a 15,000-point spectrum on one CPU core. The last group uses the <a href="#34-truncate-the-window">truncated window</a>, the only one that ko-smooth and hvsrpy offer, and was measured on another Linux computer.</i>
 </p>
 
-- On this spectrum, the library is about 20,000 to 80,000 times faster than [pykooh](https://github.com/arkottke/pykooh), 30,000 to 50,000 times faster than [konnoohmachi](https://github.com/HerrMuellerluedenscheid/konnoohmachi), and 30,000 to 240,000 times faster than [obspy](https://github.com/obspy/obspy), depending on the computer. [hvsrpy](https://github.com/jpvantassel/hvsrpy) only offers a truncated window, for which this library is 6,700 times faster on the Linux computer.
-- The speedup also depends on the length of the spectrum. Over pykooh, it is less than 300 times at 500 points, and it continues to grow beyond 15,000 points. See [Benchmarks](#5-benchmarks).
-- The results are the same. pykooh, konnoohmachi, and obspy agree with this library to about 1e-14.
+- On this spectrum, the library is about 20,000 to 80,000 times faster than [pykooh](https://github.com/arkottke/pykooh), 30,000 to 50,000 times faster than [konnoohmachi](https://github.com/HerrMuellerluedenscheid/konnoohmachi), and 30,000 to 240,000 times faster than [obspy](https://github.com/obspy/obspy), depending on the computer. [ko-smooth](https://github.com/jpvantassel/ko-smooth), written in C++, and [hvsrpy](https://github.com/jpvantassel/hvsrpy) only offer a truncated window, for which this library is 2,500 and 6,300 times faster.
+- The speedup also depends on the length of the spectrum. Over pykooh, it is less than 300 times at 500 points, and it continues to grow beyond 15,000 points. Over ko-smooth, it is about 30 times at 500 points. See [Benchmarks](#5-benchmarks).
+- The results are the same. pykooh, konnoohmachi, and obspy agree with this library to about 1e-14. With the truncated window, ko-smooth agrees to 1e-13.
 
 ## 1. Why it is so fast
 
@@ -107,7 +107,7 @@ The window of Konno and Ohmachi (1998) extends over all frequencies. Some progra
 smoothed = ko.smooth(spectrum, freq, bandwidth=40, method="truncated")
 ```
 
-hvsrpy, and pykooh with `simplified=True`, use this window as well. They differ where it contains few or no points of the spectrum, for example at low frequencies: pykooh returns NaN if the weights add up to 0.3 or less, and hvsrpy returns 0 if the window is empty. This library uses the full window if the truncated one is empty, so every output has a value. If a frequency lies on the edge of the window to within a relative difference of 1e-14, which can happen with logarithmic spacing, this library includes it. In the others, rounding decides, and the results can differ by about 1e-6. It is slower than the default, `method="exact"`, on all but short spectra.
+hvsrpy, ko-smooth, and pykooh with `simplified=True` use this window as well. They differ where it contains few or no points of the spectrum, for example at low frequencies: pykooh returns NaN if the weights add up to 0.3 or less, and hvsrpy and ko-smooth return 0 if the window is empty. This library uses the full window if the truncated one is empty, so every output has a value. If a frequency lies on the edge of the window to within a relative difference of 1e-14, which can happen with logarithmic spacing, this library includes it. In the others, rounding decides, and the results can differ by about 1e-6. It is slower than the default, `method="exact"`, on all but short spectra.
 
 ### 3.5. Use several CPU cores
 
@@ -155,8 +155,9 @@ The benchmarks use the spectrum of [Section 4.3](#43-tohoku-oki-2011), which has
 | Linux | Intel Xeon, 2.8 GHz, with AVX-512 (virtual machine) | 3.13 |
 | Windows | Intel Core i5, 6 cores, 2.9 GHz | 3.10 |
 | macOS | Apple M2, 8 cores | 3.10 |
+| Linux, truncated window | Intel Xeon, 2.1 GHz, with AVX-512 (virtual machine) | 3.13 |
 
-All libraries run on one core. Their versions are pykooh 0.5.1, konnoohmachi 1.0.0, obspy 1.5.2, and hvsrpy 2.1.0. Each time is the best of at least three runs, or a single run if it takes more than ten seconds. The time that Numba takes to compile pykooh and hvsrpy is excluded. `demo/benchmark.py` reproduces the tables.
+All libraries run on one core. Their versions are pykooh 0.5.1, konnoohmachi 1.0.0, obspy 1.5.2, hvsrpy 2.1.0, and ko-smooth at commit `d5c92ed`, compiled by g++ 13.3 with `-O3` as in its release build. Each time is the best of at least three runs, or a single run if it takes more than ten seconds. The time that Numba takes to compile pykooh and hvsrpy is excluded. `demo/benchmark.py` reproduces the tables.
 
 ### 5.1. One spectrum, full window
 
@@ -185,14 +186,19 @@ The shorter spectra consist of every 30th, 10th, and 3rd point of the record.
 
 ### 5.2. One spectrum, truncated window
 
-This is the window of [Section 3.4](#34-truncate-the-window). "15,000 outputs" is one per input frequency, and "419 outputs" is 100 per decade. The times are from the Linux computer.
+This is the window of [Section 3.4](#34-truncate-the-window). The spectra are those of [Section 5.1](#51-one-spectrum-full-window), with one output per input frequency. The last row has 419 outputs, which is 100 per decade. The times are from the 2.1 GHz Linux computer.
 
-| Outputs | fast-konno-ohmachi (ms) | pykooh (ms) | hvsrpy (ms) | vs pykooh | vs hvsrpy |
-|---|---|---|---|---|---|
-| 15,000 | 0.465 | 1,200 | 3,120 | 2,600x | 6,700x |
-| 419 | 0.235 | 13.3 | 23.3 | 57x | 99x |
+| Frequencies | Outputs | fast-konno-ohmachi (ms) | ko-smooth (ms) | pykooh (ms) | hvsrpy (ms) | vs ko-smooth | vs pykooh | vs hvsrpy |
+|---|---|---|---|---|---|---|---|---|
+| 500 | 500 | 0.0348 | 1.09 | 1.19 | 2.65 | 31x | 34x | 76x |
+| 1,500 | 1,500 | 0.0558 | 9.59 | 10.3 | 25.3 | 170x | 190x | 450x |
+| 5,000 | 5,000 | 0.142 | 117 | 120 | 293 | 820x | 850x | 2,100x |
+| 15,000 | 15,000 | 0.422 | 1,060 | 1,080 | 2,660 | 2,500x | 2,600x | 6,300x |
+| 15,000 | 419 | 0.204 | 13.4 | 13.1 | 22.4 | 66x | 64x | 110x |
 
-Below 0.01 Hz, 18 of the 419 outputs have no point of the spectrum inside the truncated window. There hvsrpy returns 0 and pykooh returns NaN, while fast-konno-ohmachi uses the full window. At all other outputs, the results of hvsrpy agree to 1e-13 of the peak.
+- ko-smooth can use several cores, through OpenMP. With 4 cores it takes 304 ms for 15,000 outputs, which is 720 times as long as fast-konno-ohmachi takes on one.
+- ko-smooth is a program that reads a CSV file and writes 512 fixed output frequencies. `demo/ko_smooth_wrapper.cpp` therefore calls its smoothing function directly.
+- Below 0.01 Hz, 18 of the 419 outputs have no point of the spectrum inside the truncated window. There ko-smooth and hvsrpy return 0 and pykooh returns NaN, while fast-konno-ohmachi uses the full window. At all other outputs, the results of ko-smooth and hvsrpy agree to 1e-13 of the peak.
 
 ### 5.3. Many spectra, full window
 

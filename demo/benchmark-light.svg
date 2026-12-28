@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 526" width="680" role="img" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
-<title>Linux, fast-konno-ohmachi: 0.0000836 s; Linux, konnoohmachi: 4.48 s; Linux, pykooh: 6.63 s; Linux, obspy: 19.7 s; Windows, fast-konno-ohmachi: 0.000106 s; Windows, konnoohmachi: 3.21 s; Windows, pykooh: 5.25 s; Windows, obspy: 8.52 s; macOS, fast-konno-ohmachi: 0.000100 s; macOS, konnoohmachi: 3.16 s; macOS, pykooh: 2.42 s; macOS, obspy: 3.72 s</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 710" width="680" role="img" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, Helvetica, Arial, sans-serif" font-size="14">
+<title>Linux, fast-konno-ohmachi: 0.0000836 s; Linux, konnoohmachi: 4.48 s; Linux, pykooh: 6.63 s; Linux, obspy: 19.7 s; Windows, fast-konno-ohmachi: 0.000106 s; Windows, konnoohmachi: 3.21 s; Windows, pykooh: 5.25 s; Windows, obspy: 8.52 s; macOS, fast-konno-ohmachi: 0.000100 s; macOS, konnoohmachi: 3.16 s; macOS, pykooh: 2.42 s; macOS, obspy: 3.72 s; Linux, truncated window, fast-konno-ohmachi: 0.000422 s; Linux, truncated window, ko-smooth: 1.06 s; Linux, truncated window, pykooh: 1.08 s; Linux, truncated window, hvsrpy: 2.66 s</title>
 <text x="168.0" y="19.0" text-anchor="start" font-size="14" font-weight="600" fill="#191919">Linux<tspan dx="8" font-size="12" font-weight="400" fill="#666666">Intel Xeon, 2.8 GHz</tspan></text>
 <path d="M168 30V118" stroke="#b4b4b4"/>
 <text x="156.0" y="46.0" text-anchor="end" font-size="14" font-weight="600" fill="#191919">fast-konno-ohmachi</text>
@@ -42,21 +42,39 @@
 <text x="156.0" y="408.0" text-anchor="end" font-size="14" font-weight="400" fill="#191919">obspy</text>
 <path d="M168 395.5h58.31a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-58.31z" fill="#b4b4b4"/>
 <text x="238.3" y="408.0" text-anchor="start" font-size="14" font-weight="400" fill="#191919">3.72 s<tspan dx="8" font-size="12" font-weight="400" fill="#666666">37,000× slower</tspan></text>
-<path d="M168 414h330" stroke="#b4b4b4"/>
-<path d="M168.0 414v5" stroke="#b4b4b4"/>
-<text x="168.0" y="433.0" text-anchor="middle" font-size="12" font-weight="400" fill="#666666">0 s</text>
-<path d="M251.8 414v5" stroke="#b4b4b4"/>
-<text x="251.8" y="433.0" text-anchor="middle" font-size="12" font-weight="400" fill="#666666">5 s</text>
-<path d="M335.5 414v5" stroke="#b4b4b4"/>
-<text x="335.5" y="433.0" text-anchor="middle" font-size="12" font-weight="400" fill="#666666">10 s</text>
-<path d="M419.3 414v5" stroke="#b4b4b4"/>
-<text x="419.3" y="433.0" text-anchor="middle" font-size="12" font-weight="400" fill="#666666">15 s</text>
-<text x="156.0" y="464.0" text-anchor="end" font-size="12" font-weight="400" fill="#191919">fast-konno-ohmachi</text>
-<text x="168.0" y="464.0" text-anchor="start" font-size="12" font-weight="400" fill="#666666">(This library)</text>
-<text x="156.0" y="482.0" text-anchor="end" font-size="12" font-weight="400" fill="#191919">konnoohmachi</text>
-<text x="168.0" y="482.0" text-anchor="start" font-size="12" font-weight="400" fill="#666666">https://github.com/HerrMuellerluedenscheid/konnoohmachi</text>
-<text x="156.0" y="500.0" text-anchor="end" font-size="12" font-weight="400" fill="#191919">pykooh</text>
-<text x="168.0" y="500.0" text-anchor="start" font-size="12" font-weight="400" fill="#666666">https://github.com/arkottke/pykooh</text>
-<text x="156.0" y="518.0" text-anchor="end" font-size="12" font-weight="400" fill="#191919">obspy</text>
-<text x="168.0" y="518.0" text-anchor="start" font-size="12" font-weight="400" fill="#666666">https://github.com/obspy/obspy</text>
+<text x="168.0" y="463.0" text-anchor="start" font-size="14" font-weight="600" fill="#191919">Linux, truncated window<tspan dx="8" font-size="12" font-weight="400" fill="#666666">Intel Xeon, 2.1 GHz</tspan></text>
+<path d="M168 474V562" stroke="#b4b4b4"/>
+<text x="156.0" y="490.0" text-anchor="end" font-size="14" font-weight="600" fill="#191919">fast-konno-ohmachi</text>
+<path d="M168 477.5h1.00a1.0 1.0 0 0 1 1.0 1.0v13.0a1.0 1.0 0 0 1 -1.0 1.0h-1.00z" fill="#257de0"/>
+<text x="178.0" y="490.0" text-anchor="start" font-size="14" font-weight="600" fill="#191919">0.000422 s<tspan dx="8" font-size="12" font-weight="400" fill="#666666"></tspan></text>
+<text x="156.0" y="512.0" text-anchor="end" font-size="14" font-weight="400" fill="#191919">ko-smooth</text>
+<path d="M168 499.5h13.76a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-13.76z" fill="#b4b4b4"/>
+<text x="193.8" y="512.0" text-anchor="start" font-size="14" font-weight="400" fill="#191919">1.06 s<tspan dx="8" font-size="12" font-weight="400" fill="#666666">2,500× slower</tspan></text>
+<text x="156.0" y="534.0" text-anchor="end" font-size="14" font-weight="400" fill="#191919">pykooh</text>
+<path d="M168 521.5h14.09a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-14.09z" fill="#b4b4b4"/>
+<text x="194.1" y="534.0" text-anchor="start" font-size="14" font-weight="400" fill="#191919">1.08 s<tspan dx="8" font-size="12" font-weight="400" fill="#666666">2,600× slower</tspan></text>
+<text x="156.0" y="556.0" text-anchor="end" font-size="14" font-weight="400" fill="#191919">hvsrpy</text>
+<path d="M168 543.5h40.56a4.0 4.0 0 0 1 4.0 4.0v7.0a4.0 4.0 0 0 1 -4.0 4.0h-40.56z" fill="#b4b4b4"/>
+<text x="220.6" y="556.0" text-anchor="start" font-size="14" font-weight="400" fill="#191919">2.66 s<tspan dx="8" font-size="12" font-weight="400" fill="#666666">6,300× slower</tspan></text>
+<path d="M168 562h330" stroke="#b4b4b4"/>
+<path d="M168.0 562v5" stroke="#b4b4b4"/>
+<text x="168.0" y="581.0" text-anchor="middle" font-size="12" font-weight="400" fill="#666666">0 s</text>
+<path d="M251.8 562v5" stroke="#b4b4b4"/>
+<text x="251.8" y="581.0" text-anchor="middle" font-size="12" font-weight="400" fill="#666666">5 s</text>
+<path d="M335.5 562v5" stroke="#b4b4b4"/>
+<text x="335.5" y="581.0" text-anchor="middle" font-size="12" font-weight="400" fill="#666666">10 s</text>
+<path d="M419.3 562v5" stroke="#b4b4b4"/>
+<text x="419.3" y="581.0" text-anchor="middle" font-size="12" font-weight="400" fill="#666666">15 s</text>
+<text x="156.0" y="612.0" text-anchor="end" font-size="12" font-weight="400" fill="#191919">fast-konno-ohmachi</text>
+<text x="168.0" y="612.0" text-anchor="start" font-size="12" font-weight="400" fill="#666666">(This library)</text>
+<text x="156.0" y="630.0" text-anchor="end" font-size="12" font-weight="400" fill="#191919">konnoohmachi</text>
+<text x="168.0" y="630.0" text-anchor="start" font-size="12" font-weight="400" fill="#666666">https://github.com/HerrMuellerluedenscheid/konnoohmachi</text>
+<text x="156.0" y="648.0" text-anchor="end" font-size="12" font-weight="400" fill="#191919">pykooh</text>
+<text x="168.0" y="648.0" text-anchor="start" font-size="12" font-weight="400" fill="#666666">https://github.com/arkottke/pykooh</text>
+<text x="156.0" y="666.0" text-anchor="end" font-size="12" font-weight="400" fill="#191919">obspy</text>
+<text x="168.0" y="666.0" text-anchor="start" font-size="12" font-weight="400" fill="#666666">https://github.com/obspy/obspy</text>
+<text x="156.0" y="684.0" text-anchor="end" font-size="12" font-weight="400" fill="#191919">ko-smooth</text>
+<text x="168.0" y="684.0" text-anchor="start" font-size="12" font-weight="400" fill="#666666">https://github.com/jpvantassel/ko-smooth</text>
+<text x="156.0" y="702.0" text-anchor="end" font-size="12" font-weight="400" fill="#191919">hvsrpy</text>
+<text x="168.0" y="702.0" text-anchor="start" font-size="12" font-weight="400" fill="#666666">https://github.com/jpvantassel/hvsrpy</text>
 </svg>

@@ -1,11 +1,17 @@
 """
-Time fast_konno_ohmachi against pykooh, konnoohmachi, obspy and hvsrpy.
+Time fast_konno_ohmachi against pykooh, konnoohmachi, obspy, hvsrpy and ko-smooth.
 
     pip install fast-konno-ohmachi pykooh obspy hvsrpy ipython scipy
     pip install git+https://github.com/HerrMuellerluedenscheid/konnoohmachi
     python demo/benchmark.py          # the exact window, in about 90 seconds
-    python demo/benchmark.py --tasks  # the other tables, in about two minutes
+    python demo/benchmark.py --tasks  # the other tables, in about three minutes
     python demo/benchmark.py --chart  # redraws the SVG figures from RESULTS and FACTORS
+
+ko-smooth is C++ and not a Python package. To include it in --tasks, clone it
+and point KO_SMOOTH at the clone. It needs a C++ compiler, which CXX selects:
+
+    git clone https://github.com/jpvantassel/ko-smooth ../ko-smooth
+    KO_SMOOTH=../ko-smooth python demo/benchmark.py --tasks
 
 Every library smooths the Tohoku record in this folder, or every k-th sample
 of it, on one core. Each time is the best of several runs, except where one run
@@ -18,12 +24,17 @@ CachedSmoother stores the exact window as a dense matrix, one weight per pair,
 and has no batch method, so 64 spectra count as 64 times one.
 konnoohmachi and obspy have the exact window only, and write one output per
 input. obspy gets normalize=True, which divides by the sum of weights as the
-others do. hvsrpy has the cut window only. It imports IPython without
-installing it.
+others do. hvsrpy and ko-smooth have the cut window only. hvsrpy imports
+IPython without installing it. ko-smooth is compiled with the flags of its own
+release build.
 """
 
 import argparse
+import ctypes
 import os
+import subprocess
+import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -94,6 +105,39 @@ def table(header, rows):
         print("| " + " | ".join(row) + " |")
 
 
+def load_ko_smooth(openmp=False):
+    """ko-smooth's function, compiled from the clone at KO_SMOOTH."""
+    clone = Path(os.environ["KO_SMOOTH"]).resolve()
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        flags = ["-O3", "-DNDEBUG", "-std=gnu++14", "-fPIC", "-shared"]
+        if openmp:
+            flags.append("-fopenmp")
+        else:
+            # smooth.h includes omp.h even without OpenMP, and not every
+            # compiler has one.
+            (folder / "omp.h").touch()
+            flags.append(f"-I{folder}")
+        sources = [HERE / "ko_smooth_wrapper.cpp", clone / "src" / "smooth.cpp"]
+        target = folder / "ko_smooth.so"
+        compiler = os.environ.get("CXX", "c++")
+        command = [compiler, *flags, f"-I{clone / 'include'}", *sources, "-o", target]
+        subprocess.run(command, check=True)
+        function = ctypes.CDLL(str(target)).ko_smooth
+
+    array = np.ctypeslib.ndpointer(np.float64, flags="C_CONTIGUOUS")
+    size = ctypes.c_size_t
+    function.restype = None
+    function.argtypes = [array, array, size, array, size, ctypes.c_float, ctypes.c_int, array]
+
+    def smooth(freq, spec, outputs, bandwidth, threads=1):
+        result = np.empty(outputs.size)
+        function(freq, spec, freq.size, outputs, outputs.size, bandwidth, threads, result)
+        return result
+
+    return smooth
+
+
 def compare(ours, others):
     """Times for `ours` and for each named function in `others`, whose results
     have to match."""
@@ -105,16 +149,17 @@ def compare(ours, others):
     return times
 
 
-def comparison_table(label, rows):
-    """Prints one row of times and factors for each `(label, times)`."""
+def comparison_table(labels, rows):
+    """Prints one row of times and factors for each `(values, times)`, where
+    `values` fills the columns named by `labels`."""
     names = list(rows[0][1])
     lines = []
-    for size, times in rows:
+    for values, times in rows:
         ours, *others = times.values()
         factors = [ratio(other, ours) for other in others]
-        lines.append([size, *map(milliseconds, times.values()), *factors])
+        lines.append([*values, *map(milliseconds, times.values()), *factors])
     header = [f"{name} (ms)" for name in names] + [f"vs {name}" for name in names[1:]]
-    table([label, *header], lines)
+    table([*labels, *header], lines)
 
 
 def exact_window(freq, spec):
@@ -129,14 +174,16 @@ def exact_window(freq, spec):
     )
 
 
-def cut_window(freq, spec, outputs):
+def cut_window(freq, spec, outputs, ko_smooth=None):
     """Times for the cut window at `outputs`."""
+    others = {}
+    if ko_smooth:
+        others["ko-smooth"] = lambda: ko_smooth(freq, spec, outputs, BANDWIDTH)
+    others["pykooh"] = lambda: pykooh.smooth(outputs, freq, spec, BANDWIDTH, simplified=True)
+    others["hvsrpy"] = lambda: hvsrpy_smooth(freq, spec[None, :], outputs, BANDWIDTH)[0]
     return compare(
         lambda: ko.smooth(spec, freq, BANDWIDTH, freq_out=outputs, method="truncated"),
-        {
-            "pykooh": lambda: pykooh.smooth(outputs, freq, spec, BANDWIDTH, simplified=True),
-            "hvsrpy": lambda: hvsrpy_smooth(freq, spec[None, :], outputs, BANDWIDTH)[0],
-        },
+        others,
     )
 
 
@@ -145,8 +192,8 @@ def by_length(freq, spec):
     rows = []
     for step in (30, 10, 3, 1):
         times = exact_window(freq[::step].copy(), spec[::step].copy())
-        rows.append((f"{freq[::step].size:,}", times))
-    comparison_table("Frequencies", rows)
+        rows.append(((f"{freq[::step].size:,}",), times))
+    comparison_table(("Frequencies",), rows)
 
 
 def cached(freq, spec, outputs):
@@ -175,27 +222,45 @@ def cached(freq, spec, outputs):
 
 
 def by_task(freq, spec):
-    """Prints tables for the whole record, at all of its frequencies and at 100
-    per decade."""
+    """Prints the table of the cut window, over record lengths and for the whole
+    record at 100 outputs per decade, and then the other tables of the whole
+    record."""
     decades = np.log10(freq[-1] / freq[0])
     log_spaced = np.geomspace(freq[0], freq[-1], int(np.rint(100 * decades)) + 1)
-    grids = (freq, log_spaced)
-    comparison_table("Outputs", [(f"{g.size:,}", cut_window(freq, spec, g)) for g in grids])
+    ko_smooth = load_ko_smooth() if "KO_SMOOTH" in os.environ else None
+    cases = [(freq[::k].copy(), spec[::k].copy(), freq[::k].copy()) for k in (30, 10, 3, 1)]
+    cases.append((freq, spec, log_spaced))
+    rows = []
+    for f, s, outputs in cases:
+        times = cut_window(f, s, outputs, ko_smooth)
+        rows.append(((f"{f.size:,}", f"{outputs.size:,}"), times))
+    comparison_table(("Frequencies", "Outputs"), rows)
+    # ko-smooth can also use several cores, through OpenMP.
+    if ko_smooth and sys.platform == "linux":
+        parallel = load_ko_smooth(openmp=True)
+        cores = len(os.sched_getaffinity(0))
+        seconds, _ = best_time(lambda: parallel(freq, spec, freq, BANDWIDTH, threads=cores))
+        print(f"\nko-smooth on {cores} cores, 15,000 outputs: {milliseconds(seconds)} ms")
     times = compare(
         lambda: ko.smooth(spec, freq, BANDWIDTH, freq_out=log_spaced),
         {"pykooh": lambda: pykooh.smooth(log_spaced, freq, spec, BANDWIDTH)},
     )
-    comparison_table("Outputs", [(f"{log_spaced.size:,}", times)])
+    comparison_table(("Outputs",), [((f"{log_spaced.size:,}",), times)])
     rows = cached(freq, spec, freq) + cached(freq, spec, log_spaced)
     table(("Task", "Outputs", "fast-konno-ohmachi (ms)", "pykooh (ms)", "Speedup"), rows)
 
 
-LIBRARIES = (
+ADDRESSES = (
     ("fast-konno-ohmachi", "(This library)"),
     ("konnoohmachi", "https://github.com/HerrMuellerluedenscheid/konnoohmachi"),
     ("pykooh", "https://github.com/arkottke/pykooh"),
     ("obspy", "https://github.com/obspy/obspy"),
+    ("ko-smooth", "https://github.com/jpvantassel/ko-smooth"),
+    ("hvsrpy", "https://github.com/jpvantassel/hvsrpy"),
 )
+# The libraries in the order of the times below, for each window.
+EXACT_LIBRARIES = ("fast-konno-ohmachi", "konnoohmachi", "pykooh", "obspy")
+CUT_LIBRARIES = ("fast-konno-ohmachi", "ko-smooth", "pykooh", "hvsrpy")
 
 # The last row that this script printed on each computer: seconds for all 15,000
 # frequencies, and the factors, which come from times with more digits.
@@ -218,6 +283,15 @@ RESULTS = (
         (100e-6, 3.16, 2.42, 3.72),
         (1, 32_000, 24_000, 37_000),
     ),
+)
+
+# The same for the cut window, from the 15,000 row of --tasks. ko-smooth has been
+# timed on this computer only, which is not the Linux computer above.
+CUT_RESULTS = (
+    "Linux, truncated window",
+    "Intel Xeon, 2.1 GHz",
+    (422e-6, 1.06, 1.08, 2.66),
+    (1, 2_500, 2_600, 6_300),
 )
 
 # What each factor leaves of pykooh's time on the Linux computer, in seconds. The
@@ -263,18 +337,21 @@ def two_tone(x, y, words, note, primary, secondary, weight):
 
 def draw_times(dark):
     """A bar chart in the style of the uv and Ruff READMEs, as SVG text. There is
-    one group of bars for each computer, and all share the axis."""
+    one group of bars for each computer, and one for the cut window. All share
+    the axis."""
     primary, secondary, gray, accent = colors(dark)
     left, plot, slot, height, heading, gap = 168, 330, 22, 15, 26, 34
-    scale = plot / max(max(times) for _, _, times, _ in RESULTS)
+    groups = [(EXACT_LIBRARIES, result) for result in RESULTS]
+    groups.append((CUT_LIBRARIES, CUT_RESULTS))
+    scale = plot / max(max(times) for _, (_, _, times, _) in groups)
     parts, summary = [], []
     bottom = 4 - gap
-    for system, processor, times, factors in RESULTS:
+    for names, (system, processor, times, factors) in groups:
         top = bottom + gap + heading
         bottom = top + slot * len(times)
         parts.append(two_tone(left, top - 11, system, processor, primary, secondary, 600))
         parts.append(f'<path d="M{left} {top}V{bottom}" stroke="{gray}"/>')
-        for i, (seconds, factor) in enumerate(zip(times, factors, strict=True)):
+        for i, (name, seconds, factor) in enumerate(zip(names, times, factors, strict=True)):
             ours = i == 0
             y = top + slot * i + (slot - height) / 2
             # The true length of our bar is far below a pixel; two make it visible.
@@ -285,14 +362,14 @@ def draw_times(dark):
             value = f"{three_digits(seconds)} s"
             note = "" if ours else f"{factor:,}× slower"
             parts += [
-                text(left - 12, middle, LIBRARIES[i][0], primary, "end", weight=weight),
+                text(left - 12, middle, name, primary, "end", weight=weight),
                 (
                     f'<path d="M{left} {y}h{length - r:.2f}a{r} {r} 0 0 1 {r} {r}v{height - 2 * r}'
                     f'a{r} {r} 0 0 1 -{r} {r}h-{length - r:.2f}z" fill="{accent if ours else gray}"/>'
                 ),
                 two_tone(left + length + 8, middle, value, note, primary, secondary, weight),
             ]
-            summary.append(f"{system}, {LIBRARIES[i][0]}: {value}")
+            summary.append(f"{system}, {name}: {value}")
     # Short ticks and a baseline: full gridlines would run through the labels.
     parts.append(f'<path d="M{left} {bottom}h{plot}" stroke="{gray}"/>')
     for tick in range(0, int(plot / scale) + 1, 5):
@@ -300,7 +377,7 @@ def draw_times(dark):
         parts.append(f'<path d="M{x:.1f} {bottom}v5" stroke="{gray}"/>')
         parts.append(text(x, bottom + 19, f"{tick} s", secondary, "middle", 12))
     bottom += 32
-    for name, address in LIBRARIES:
+    for name, address in ADDRESSES:
         bottom += 18
         parts.append(text(left - 12, bottom, name, primary, "end", 12))
         parts.append(text(left, bottom, address, secondary, size=12))
