@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (2026-12-25)
+## 0.2.0 (2026-12-28)
 
 This version is a complete rewrite in Rust with a new algorithm, band-limited gridding. It is not compatible with code written for 0.1.0.
 
