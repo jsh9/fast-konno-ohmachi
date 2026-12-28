@@ -9,10 +9,10 @@
 //! outputs instead of their product (`grid` for the exact window, `sliding` for
 //! the cut one). The estimates in [`cost`] pick the cheaper.
 
-use std::convert::Infallible;
 use std::mem::take;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::bounds::settle;
 use crate::cells::{cell_count, Cells};
@@ -76,6 +76,25 @@ pub fn available_cores() -> usize {
         .unwrap_or(1)
 }
 
+/// [`available_cores`] as of at most a second ago. To count them takes a fifth as
+/// long as smoothing a long record, because the CPU quota is in files.
+fn recent_cores() -> usize {
+    static RECENT: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    // A process that was forked while another thread held the lock would wait
+    // for it forever.
+    let Ok(mut recent) = RECENT.try_lock() else {
+        return available_cores();
+    };
+    match *recent {
+        Some((when, count)) if when.elapsed() < Duration::from_secs(1) => count,
+        _ => {
+            let count = available_cores();
+            *recent = Some((Instant::now(), count));
+            count
+        }
+    }
+}
+
 /// The error for an `n_cores` outside `1..=available_cores()`, quoting the value
 /// as given. `positive` says which side of the range it fell off.
 pub fn bad_core_count(n_cores: impl std::fmt::Display, positive: bool) -> KernelError {
@@ -102,11 +121,15 @@ impl Cores {
         match n_cores {
             None => Ok(Cores::All),
             Some(n) if n < 1 => Err(bad_core_count(n, false)),
-            // Everyone has one. Counting the others reads the process's CPU
-            // quota from the file system, which takes a fifth as long as
-            // smoothing a long record.
-            Some(n) if n == 1 || n as usize <= available_cores() => Ok(Cores::AtMost(n as usize)),
-            Some(n) => Err(bad_core_count(n, true)),
+            Some(n) => {
+                let count = n as usize;
+                // There may be more cores now than a second ago.
+                if count == 1 || count <= recent_cores() || count <= available_cores() {
+                    Ok(Cores::AtMost(count))
+                } else {
+                    Err(bad_core_count(n, true))
+                }
+            }
         }
     }
 
@@ -206,6 +229,13 @@ mod cost {
     /// exists.
     pub const GRID_APPLY: f64 = 0.65;
     pub const SLIDING_APPLY: f64 = 0.8;
+    /// A plan uses the grid or the sliding window if smoothing one signal with it
+    /// from scratch takes less than this many times as long as summing over
+    /// stored weights. Most of that favor is for what the plan saves. The rest
+    /// is because signals of a batch share work, because such a plan is built
+    /// more than ten times faster, and because weights that no longer fit in the
+    /// cache take longer than estimated.
+    pub const PLAN_FAVOR: f64 = 2.0;
 }
 
 /// Beyond this many cells the grid would take more than about 200 MB.
@@ -293,9 +323,10 @@ impl<'a> Problem<'a> {
         cost::DIRECT_VALUE * self.values() + self.pair_time(pairs, pair)
     }
 
-    /// Time to apply a plan of `pairs` pairs to one signal.
-    fn planned_time(&self, pairs: f64, pair: f64) -> f64 {
-        if pairs <= MOST_STORED {
+    /// Time to apply a plan of `pairs` pairs to one signal, if it may store
+    /// `room` weights.
+    fn planned_time(&self, pairs: f64, pair: f64, room: f64) -> f64 {
+        if pairs <= room {
             cost::STORED_WEIGHT * pairs + cost::STORED_OUTPUT * self.freq_out.len() as f64
         } else {
             self.pair_time(pairs, pair)
@@ -390,8 +421,7 @@ impl<'a> Problem<'a> {
         ))
     }
 
-    /// Returns whether [`settle`] would change nothing, like
-    /// [`Problem::smooth_cut`].
+    /// Returns whether [`settle`] is known to change nothing.
     fn smooth_exact(
         &self,
         signal: &[f64],
@@ -437,21 +467,13 @@ impl<'a> Problem<'a> {
         Ok(())
     }
 
-    fn smooth_cut(
-        &self,
-        signal: &[f64],
-        out: &mut [f64],
-        cores: Cores,
-    ) -> Result<bool, KernelError> {
+    fn smooth_cut(&self, signal: &[f64], out: &mut [f64], cores: Cores) -> Result<(), KernelError> {
         let mut windows = self.windows();
         let direct_time = self.direct_time(windows.pairs, cost::DIRECT_CUT_PAIR);
-        let mut settled = false;
         match self.sliding(&mut windows, direct_time) {
             Some((sliding, time)) => {
                 let workers = cores.workers(time);
-                let (freq_in, freq_out) = (self.freq_in, self.freq_out);
-                let (thin, others) = sliding.smooth(freq_in, freq_out, signal, out, workers);
-                settled = others && thin.is_empty() && windows.empty.is_empty();
+                let thin = sliding.smooth(self.freq_in, self.freq_out, signal, out, workers);
                 if !thin.is_empty() {
                     self.direct(Window::Cut, thin, signal, out, 1)?;
                 }
@@ -465,8 +487,7 @@ impl<'a> Problem<'a> {
                 self.direct(Window::Cut, outputs, signal, out, workers)?;
             }
         }
-        self.smooth_some(windows.empty, signal, out, cores, Route::Fft)?;
-        Ok(settled)
+        self.smooth_some(windows.empty, signal, out, cores, Route::Fft)
     }
 }
 
@@ -490,7 +511,7 @@ pub fn smooth_signal(
     let mut out = vec![0.0; freq_out.len()];
     let smooth = |signal: &[f64], out: &mut [f64]| match method {
         Method::Exact => problem.smooth_exact(signal, out, cores, Route::Fft),
-        Method::Truncated => problem.smooth_cut(signal, out, cores),
+        Method::Truncated => problem.smooth_cut(signal, out, cores).map(|()| false),
     };
     if !smooth(signal, &mut out)? {
         settle(problem.isa, signal, &mut out, |signal, out| {
@@ -651,13 +672,16 @@ pub struct Plan {
 
 impl Kind {
     /// Sums over the samples `range(c)` of every output `c`, `pairs` in total.
+    /// Takes the weights it stores off `room`.
     fn of_pairs(
         problem: &Problem<'_>,
         window: Window,
         pairs: f64,
+        room: &mut f64,
         range: impl Fn(usize) -> (usize, usize),
     ) -> Result<Self, KernelError> {
-        if pairs <= MOST_STORED {
+        if pairs <= *room {
+            *room -= pairs;
             return Ok(Kind::Stored(Rows::new(problem, window, range)?));
         }
         let outputs = (0..problem.freq_out.len())
@@ -686,34 +710,33 @@ impl Plan {
         method: Method,
     ) -> Result<Self, KernelError> {
         Problem::new(&freq_in, &freq_out, bandwidth).validate()?;
-        Plan::build(freq_in, freq_out, bandwidth, method, Route::Fft)
+        let mut room = MOST_STORED;
+        Plan::build(freq_in, freq_out, bandwidth, method, Route::Fft, &mut room)
     }
 
     /// `route` is the first to consider. [`Route::Pairs`] rules the fast methods
-    /// out.
+    /// out. `room` is how many weights the plan and its patches may store.
     fn build(
         freq_in: Arc<[f64]>,
         freq_out: Arc<[f64]>,
         bandwidth: f64,
         method: Method,
         route: Route,
+        room: &mut f64,
     ) -> Result<Self, KernelError> {
         let problem = Problem::new(&freq_in, &freq_out, bandwidth);
         // Outputs left to another plan: which, by what method and route.
         let mut left: Vec<(Vec<usize>, Method, Route)> = Vec::new();
         // No estimate is below zero, so that rival is faster than anything.
-        let rival = |pair_time: f64, part: f64| {
-            if route == Route::Pairs {
-                0.0
-            } else {
-                pair_time / part
-            }
+        let favor = match route {
+            Route::Pairs => 0.0,
+            _ => cost::PLAN_FAVOR,
         };
         let (kind, time) = match method {
             Method::Exact => {
                 let pairs = problem.pairs();
-                let pair_time = problem.planned_time(pairs, cost::DIRECT_EXACT_PAIR);
-                match problem.grid(route, rival(pair_time, cost::GRID_APPLY)) {
+                let pair_time = problem.planned_time(pairs, cost::DIRECT_EXACT_PAIR, *room);
+                match problem.grid(route, favor * pair_time) {
                     Some((grid, time)) => {
                         let (weights, doubtful) = grid.weights(&freq_in, &freq_out);
                         left.push((doubtful.faint, Method::Exact, Route::Grid));
@@ -723,16 +746,17 @@ impl Plan {
                     }
                     None => {
                         let all = (0, freq_in.len());
-                        let kind = Kind::of_pairs(&problem, Window::Exact, pairs, |_| all)?;
+                        let kind = Kind::of_pairs(&problem, Window::Exact, pairs, room, |_| all)?;
                         (kind, pair_time)
                     }
                 }
             }
             Method::Truncated => {
                 let mut windows = problem.windows();
-                let pair_time = problem.planned_time(windows.pairs, cost::DIRECT_CUT_PAIR);
+                let pairs = windows.pairs;
+                let pair_time = problem.planned_time(pairs, cost::DIRECT_CUT_PAIR, *room);
                 left.push((take(&mut windows.empty), Method::Exact, Route::Fft));
-                match problem.sliding(&mut windows, rival(pair_time, cost::SLIDING_APPLY)) {
+                match problem.sliding(&mut windows, favor * pair_time) {
                     Some((sliding, time)) => {
                         let weights = sliding.weights(&freq_in, &freq_out);
                         let thin = sliding.thin(weights.iter().copied());
@@ -743,7 +767,7 @@ impl Plan {
                     }
                     None => {
                         let range = |c: usize| (windows.low[c], windows.high[c]);
-                        let kind = Kind::of_pairs(&problem, Window::Cut, windows.pairs, range)?;
+                        let kind = Kind::of_pairs(&problem, Window::Cut, pairs, room, range)?;
                         (kind, pair_time)
                     }
                 }
@@ -751,12 +775,19 @@ impl Plan {
         };
         let isa = problem.isa;
         let mut patches = Vec::new();
-        for (outputs, method, route) in left {
-            if !outputs.is_empty() {
-                let rest = outputs.iter().map(|&c| freq_out[c]).collect();
-                let plan = Plan::build(Arc::clone(&freq_in), rest, bandwidth, method, route)?;
-                patches.push((outputs, plan));
+        for (outputs, by, route) in left {
+            if outputs.is_empty() {
+                continue;
             }
+            let freq_in = Arc::clone(&freq_in);
+            if outputs.len() == freq_out.len() {
+                // Nothing of this plan would remain.
+                let plan = Plan::build(freq_in, freq_out, bandwidth, by, route, room)?;
+                return Ok(Plan { method, ..plan });
+            }
+            let rest = outputs.iter().map(|&c| freq_out[c]).collect();
+            let plan = Plan::build(freq_in, rest, bandwidth, by, route, room)?;
+            patches.push((outputs, plan));
         }
         let time = time + patches.iter().map(|(_, plan)| plan.time).sum::<f64>();
         Ok(Plan {
@@ -780,7 +811,7 @@ impl Plan {
             )));
         }
         let mut out = vec![0.0; self.freq_out.len()];
-        self.apply_rows(signal, &mut out, cores.workers(self.time));
+        self.apply_rows(signal, &mut out, cores.workers(self.time))?;
         Ok(out)
     }
 
@@ -804,7 +835,7 @@ impl Plan {
         let mut flat = zeroed_output(n_rows, n_out)?;
         let workers = cores.workers(self.time * n_rows as f64);
         if n_rows <= 1 || workers == 1 {
-            self.apply_rows(signals, &mut flat, workers);
+            self.apply_rows(signals, &mut flat, workers)?;
             return Ok(flat);
         }
         // Up to four signals share work, but only if every core has a task.
@@ -813,32 +844,46 @@ impl Plan {
             .chunks(rows * n_cols)
             .zip(flat.chunks_mut(rows * n_out))
             .collect();
+        let failed = OnceLock::new();
         for_each(workers, tasks, |(signals, out)| {
-            self.apply_rows(signals, out, 1)
+            if let Err(error) = self.apply_rows(signals, out, 1) {
+                // One of them is enough.
+                let _ = failed.set(error);
+            }
         });
-        Ok(flat)
+        failed.into_inner().map_or(Ok(flat), Err)
     }
 
     /// `out` gets one row of outputs for every row of samples in `signals`.
-    fn apply_rows(&self, signals: &[f64], out: &mut [f64], workers: usize) {
+    fn apply_rows(
+        &self,
+        signals: &[f64],
+        out: &mut [f64],
+        workers: usize,
+    ) -> Result<(), KernelError> {
         let (n_in, n_out) = (self.freq_in.len(), self.freq_out.len());
         // Up to four rows share work. More would only take memory.
         let fours = signals.chunks(4 * n_in).zip(out.chunks_mut(4 * n_out));
         for (signals, out) in fours {
-            let settled = self.apply_few(signals, out, workers);
+            let settled = self.apply_few(signals, out, workers)?;
             let rows = signals.chunks(n_in).zip(out.chunks_mut(n_out));
             for ((signal, out), _) in rows.zip(settled).filter(|(_, settled)| !settled) {
-                let Ok(()) = settle(self.isa, signal, out, |signal, out| {
-                    self.apply_few(signal, out, workers);
-                    Ok::<_, Infallible>(())
-                });
+                settle(self.isa, signal, out, |signal, out| {
+                    self.apply_few(signal, out, workers).map(drop)
+                })?;
             }
         }
+        Ok(())
     }
 
     /// [`Plan::apply_rows`] for up to four rows. Returns for each whether
-    /// [`settle`] would change nothing.
-    fn apply_few(&self, signals: &[f64], out: &mut [f64], workers: usize) -> [bool; 4] {
+    /// [`settle`] is known to change nothing.
+    fn apply_few(
+        &self,
+        signals: &[f64],
+        out: &mut [f64],
+        workers: usize,
+    ) -> Result<[bool; 4], KernelError> {
         let (n_in, n_out) = (self.freq_in.len(), self.freq_out.len());
         let mut settled = [false; 4];
         let (freq_in, freq_out) = (&self.freq_in[..], &self.freq_out[..]);
@@ -874,25 +919,25 @@ impl Plan {
                 if let [Some(a), Some(b), Some(c), Some(d)] = [(); 4].map(|_| rows.next()) {
                     let signals = [row(0), row(1), row(2), row(3)];
                     let out = [a, b, c, d];
-                    settled = sliding.apply_four(freq_in, freq_out, factor, signals, out);
+                    sliding.apply_four(freq_in, freq_out, factor, signals, out);
                 } else {
                     for (r, out) in out.chunks_mut(n_out).enumerate() {
-                        settled[r] = sliding.apply(freq_in, freq_out, factor, row(r), out, workers);
+                        sliding.apply(freq_in, freq_out, factor, row(r), out, workers);
                     }
                 }
             }
         }
         for (outputs, plan) in &self.patches {
             settled = [false; 4];
-            let mut rest = vec![0.0; out.len() / n_out * outputs.len()];
-            plan.apply_few(signals, &mut rest, workers);
+            let mut rest = zeroed_output(out.len() / n_out, outputs.len())?;
+            plan.apply_few(signals, &mut rest, workers)?;
             for (out, rest) in out.chunks_mut(n_out).zip(rest.chunks(outputs.len())) {
                 for (&c, value) in outputs.iter().zip(rest) {
                     out[c] = *value;
                 }
             }
         }
-        settled
+        Ok(settled)
     }
 }
 
@@ -1087,6 +1132,22 @@ mod tests {
         let windows = Problem::new(&small, &small, 40.0).windows();
         assert_eq!(windows.low, [0, 0, 1]);
         assert_eq!(windows.high, [2, 3, 3]);
+        let small = [16.0, 19.0].map(|f| f * 5e-324);
+        let windows = Problem::new(&small, &small, 40.0).windows();
+        assert_eq!((windows.low, windows.high), (vec![0, 0], vec![2, 2]));
+        // Windows that almost reach from the smallest float to the largest, and
+        // some that reach further.
+        for (freq_in, fc, decades, low, high) in [
+            ([5e-324, 1e-300], 7.83e301, 625.0, 1, 2),
+            ([1e-320, 1e-300], 1e308, 620.0, 1, 2),
+            ([1e300, 1e308], 1e-320, 625.0, 0, 1),
+            ([1e-300, 1e308], 1.0, 625.0, 0, 2),
+            ([5e-324, 1.7e308], 1e308, 1e4, 0, 2),
+            ([5e-324, 1.7e308], 5e-324, 1e300, 0, 2),
+        ] {
+            let windows = Problem::new(&freq_in, &[fc], 3.0 / decades).windows();
+            assert_eq!((windows.low[0], windows.high[0]), (low, high), "{fc}");
+        }
     }
 
     /// Outputs between the lowest samples of a linear axis see most samples from
@@ -1193,6 +1254,107 @@ mod tests {
         let far: Vec<f64> = (0..100).map(|i| 1e300 * (1.0 + f64::from(i))).collect();
         let plan = Plan::new(band[..].into(), far[..].into(), 1e82, Method::Exact);
         assert!(matches!(plan, Err(KernelError::Invalid(m)) if m.contains("summed to zero")));
+    }
+
+    /// Weights stored by a plan and the plans of its patches.
+    fn stored(plan: &Plan) -> usize {
+        let own = match &plan.kind {
+            Kind::Stored(rows) => rows.values.len(),
+            _ => 0,
+        };
+        own + plan.patches.iter().map(|p| stored(&p.1)).sum::<usize>()
+    }
+
+    #[test]
+    fn a_plan_and_its_patches_share_the_room_for_weights() {
+        // Half of the outputs have an empty window, and either half could store
+        // nearly as many weights as a whole plan may.
+        let freq_in: Vec<f64> = (0..2800).map(|i| 1.0 + f64::from(i) * 3e-10).collect();
+        let far = freq_in.iter().map(|f| 1000.0 * f);
+        let freq_out: Vec<f64> = freq_in.iter().copied().chain(far).collect();
+        let plan = Plan::new(
+            freq_in[..].into(),
+            freq_out[..].into(),
+            1e6,
+            Method::Truncated,
+        )
+        .unwrap();
+        assert_eq!(stored(&plan), 2800 * 2800);
+        assert!(matches!(plan.patches[0].1.kind, Kind::Direct(_)));
+        let signal = wave(freq_in.len());
+        let out = plan.apply(&signal, Cores::AtMost(1)).unwrap();
+        let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+        assert!((mean(&out[..2800]) - mean(&signal)).abs() < 0.1);
+        assert!((mean(&out[2800..]) - mean(&signal)).abs() < 0.1);
+    }
+
+    /// Where stored weights and a fast method take about as long for one signal,
+    /// the fast method is better for a batch, and its plan is ready much sooner.
+    #[test]
+    fn plans_favor_the_fast_methods() {
+        let log = |n: i32| (0..n).map(move |i| 0.01 * 1e4f64.powf(f64::from(i) / f64::from(n - 1)));
+        let linear = |n: i32| (0..n).map(move |i| 0.05 + f64::from(i) * 49.95 / f64::from(n - 1));
+        for (freq, bandwidth, method) in [
+            (linear(316).collect::<Vec<f64>>(), 40.0, Method::Exact),
+            (log(550).collect(), 100.0, Method::Exact),
+            (log(700).collect(), 188.5, Method::Exact),
+            (linear(1200).collect(), 40.0, Method::Truncated),
+            (log(3500).collect(), 40.0, Method::Truncated),
+        ] {
+            let freq: Arc<[f64]> = freq.into();
+            let plan = Plan::new(Arc::clone(&freq), freq, bandwidth, method).unwrap();
+            assert_eq!(stored(&plan), 0, "{bandwidth} {method:?}");
+        }
+    }
+
+    /// Outputs that a grid leaves to another plan can come out negative there.
+    #[test]
+    fn patched_outputs_do_not_turn_negative() {
+        let freq_in: Vec<f64> = (0..20_000).map(|i| 1.0 + f64::from(i) * 4.5e-4).collect();
+        let mut signal = vec![0.0; freq_in.len()];
+        let mut patches = 0;
+        for i in 0..60 {
+            // One sample is not zero. Half of the outputs are next to it, and the
+            // others are far away, around a zero of its window.
+            let at = 7 + 331 * i;
+            signal[at] = 1.0;
+            let turns = (150 + i) as f64 * std::f64::consts::PI;
+            let freq_out: Vec<f64> = [1.0, 10f64.powf(turns / 188.5)]
+                .into_iter()
+                .flat_map(|far| (-150..150).map(move |k| far * (1.0 + 1e-9 * f64::from(k))))
+                .map(|ratio| freq_in[at] * ratio)
+                .collect();
+            let (axis, out): (Arc<[f64]>, Arc<[f64]>) = (freq_in[..].into(), freq_out[..].into());
+            let plan = Plan::new(axis, out, 188.5, Method::Exact).unwrap();
+            let on_a_grid = |p: &&(Vec<usize>, Plan)| matches!(p.1.kind, Kind::Grid(..));
+            patches += plan.patches.iter().filter(on_a_grid).count();
+            let cores = Cores::AtMost(1);
+            let smooth =
+                smooth_signal(&freq_in, &freq_out, &signal, 188.5, Method::Exact, cores).unwrap();
+            for value in [smooth, plan.apply(&signal, cores).unwrap()].concat() {
+                assert!(value >= 0.0, "{i} {value}");
+            }
+            signal[at] = 0.0;
+        }
+        assert!(patches >= 60);
+    }
+
+    #[test]
+    fn a_patch_for_every_output_replaces_the_plan() {
+        let freq_out: Arc<[f64]> = [5.0, 5.5, 6.0].into();
+        for method in [Method::Truncated, Method::Exact] {
+            let plan = Plan::new([1.0, 2.0].into(), Arc::clone(&freq_out), 40.0, method).unwrap();
+            assert!(plan.patches.is_empty());
+            assert_eq!((plan.method, stored(&plan)), (method, 6));
+        }
+    }
+
+    #[test]
+    fn cores_are_counted_again() {
+        assert_eq!(recent_cores(), available_cores());
+        let available = available_cores() as isize;
+        assert!(Cores::new(Some(available)).is_ok());
+        assert!(Cores::new(Some(available + 1)).is_err());
     }
 
     #[test]

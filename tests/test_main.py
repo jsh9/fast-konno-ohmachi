@@ -5,6 +5,7 @@ import pickle
 import subprocess
 import sys
 import textwrap
+import time
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -430,6 +431,28 @@ def test_a_narrow_band_near_a_zero_of_the_window():
     np.testing.assert_allclose(weights.apply(signal), reference, rtol=1e-10)
 
 
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("n", [1000, 5000])
+@pytest.mark.parametrize("bandwidth", [10.0, 40.0, 188.5])
+@pytest.mark.parametrize("width", [1e-9, 1e-7, 1e-5])
+def test_a_band_so_narrow_that_its_weights_vanish_together(width, bandwidth, n, method):
+    # Rounding makes the sum of these weights negative on a grid.
+    freq = np.linspace(3.0, 3.0 * (1 + width), n)
+    signal = np.random.default_rng(13).uniform(1, 2, n)
+    zeros = 3.0 * 10 ** (np.pi / bandwidth * np.array([-9, -4, -2, -1, 1, 2, 3, 8]))
+    freq_out = np.sort(np.outer(zeros, 1 + width * np.linspace(-1, 1, 41)).ravel())
+    for outputs in (freq_out, freq_out[:1], np.geomspace(0.3, 30.0, 3000)):
+        weights = ko.PrecomputedWeights(freq, bandwidth, freq_out=outputs, method=method)
+        smoothed = ko.smooth(signal, freq, bandwidth, freq_out=outputs, method=method)
+        applied = weights.apply(signal)
+        np.testing.assert_allclose(applied, smoothed, rtol=1e-8)
+        assert smoothed.min() >= signal.min() * (1 - 1e-9)
+        assert smoothed.max() <= signal.max() * (1 + 1e-9)
+        ones = ko.smooth(np.ones(n), freq, bandwidth, freq_out=outputs, method=method)
+        np.testing.assert_allclose(ones, 1.0, rtol=1e-9)
+        np.testing.assert_allclose(weights.apply(np.ones(n)), 1.0, rtol=1e-9)
+
+
 @pytest.mark.parametrize("excess, inside", [(0.0, True), (1e-10, False), (9.2e-10, False)])
 def test_a_sample_next_to_the_cut(excess, inside):
     # An empty window would use the full one instead, which sees both samples.
@@ -482,6 +505,72 @@ def test_samples_near_the_largest_float_do_not_overflow(n, method):
     np.testing.assert_array_equal(batch[4], -batch[1])
     smoothed = ko.smooth(rows[1], freq, method=method)
     np.testing.assert_allclose(smoothed / largest, expected, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("exponent", [-1000, -650, -595, 955, 965, 1000, 1015, 1023])
+def test_powers_of_two_only_change_the_exponent(exponent, method):
+    freq = np.linspace(1.0, 50.0, 6000)
+    signal = np.random.default_rng(14).uniform(0.5, 1, freq.size)
+    factor = 2.0**exponent
+    weights = ko.PrecomputedWeights(freq, method=method)
+    np.testing.assert_array_equal(weights.apply(factor * signal), factor * weights.apply(signal))
+    smoothed = ko.smooth(signal, freq, method=method)
+    np.testing.assert_array_equal(ko.smooth(factor * signal, freq, method=method), factor * smoothed)
+
+
+@pytest.mark.parametrize("method", METHODS)
+@pytest.mark.parametrize("freq", [np.array([2.0]), np.linspace(1.0, 10.0, 3000)])
+def test_samples_near_the_smallest_float_keep_their_digits(freq, method):
+    # The weights of a single sample get as small as 1e-60 here.
+    signal = np.random.default_rng(15).uniform(1, 2, freq.size)
+    freq_out = np.geomspace(1e-3, 1e4, 2000)
+    weights = ko.PrecomputedWeights(freq, freq_out=freq_out, method=method)
+    for smooth in (weights.apply, lambda s: ko.smooth(s, freq, freq_out=freq_out, method=method)):
+        expected = smooth(signal)
+        np.testing.assert_allclose(smooth(2.0**-1000 * signal), 2.0**-1000 * expected, rtol=1e-14)
+        # Here the samples themselves only have about six digits.
+        np.testing.assert_allclose(smooth(2.0**-1052 * signal), 2.0**-1052 * expected, rtol=1e-5)
+
+
+def test_small_samples_survive_next_to_the_largest_floats():
+    # Every truncated window holds one sample or two.
+    for signal, expected in [
+        ([1e308, 1e-300, 0.0], [1e308, 1e-300, 0.0]),
+        ([1e308, -1e-300, 5e-324], [1e308, -1e-300, 5e-324]),
+        ([np.inf, 1e308, np.nan], [np.inf, 1e308, np.nan]),
+    ]:
+        freq = [1.0, 2.0, 3.0]
+        smoothed = ko.smooth(signal, freq, method="truncated")
+        np.testing.assert_array_equal(smoothed, expected)
+        weights = ko.PrecomputedWeights(freq, method="truncated")
+        np.testing.assert_array_equal(weights.apply(signal), expected)
+    freq = np.linspace(1.0, 50.0, 3000)
+    signal = np.where(freq < 10, 1e-300, 1e308)
+    signal[-1] = np.inf
+    for method in METHODS:
+        weights = ko.PrecomputedWeights(freq, method=method)
+        for smoothed in (ko.smooth(signal, freq, method=method), weights.apply(signal)):
+            if method == "truncated":
+                np.testing.assert_allclose(smoothed[freq < 8], 1e-300, rtol=1e-12)
+                inside = (freq > 12) & (freq < 40)
+                np.testing.assert_allclose(smoothed[inside], 1e308, rtol=1e-12)
+            assert not np.isfinite(smoothed[-1])
+
+
+@pytest.mark.parametrize("fraction, inside", [(1 - 1e-6, True), (1 + 1e-6, False)])
+def test_truncated_windows_almost_as_long_as_the_range_of_floats(fraction, inside):
+    freq = [5e-324, 1e-300]
+    freq_out = [7.83e301]
+    decades = np.log10(freq_out[0]) - np.log10(freq[0])
+    bandwidth = 3 / decades * fraction
+    # At this bandwidth, both samples weigh about the same.
+    expected = _reference([0.0, 1.0], freq, freq_out, bandwidth, "exact") if inside else 1.0
+    for smoothed in (
+        ko.smooth([0.0, 1.0], freq, bandwidth, freq_out=freq_out, method="truncated"),
+        ko.PrecomputedWeights(freq, bandwidth, freq_out=freq_out, method="truncated").apply([0, 1]),
+    ):
+        np.testing.assert_allclose(smoothed, expected, rtol=1e-9)
 
 
 @pytest.mark.parametrize("method", METHODS)
@@ -803,10 +892,13 @@ def test_n_cores_follow_the_cores_that_are_left():
     try:
         assert _accepts_n_cores(2)
         os.sched_setaffinity(0, {min(before)})
+        # The number of cores may be a second old.
+        time.sleep(1.1)
         assert not _accepts_n_cores(2)
         assert _accepts_n_cores(1)
     finally:
         os.sched_setaffinity(0, before)
+    # More cores count at once.
     assert _accepts_n_cores(2)
 
 
@@ -846,7 +938,37 @@ def test_a_batch_needs_little_more_memory_than_its_result():
         limit = used + 200 * 2**20
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
         result = weights.apply_many(rows, n_cores=1)
-        assert result.shape == (2000, 10_000) and result.min() == result.max() == 1.0
+        assert result.shape == (2000, 10_000)
+        assert abs(result.min() - 1) < 1e-14 and abs(result.max() - 1) < 1e-14
+    """
+    subprocess.run([sys.executable, "-c", textwrap.dedent(code)], check=True, timeout=60)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="sets a limit on Linux")
+def test_a_batch_without_memory_for_it_raises_memory_error():
+    # All outputs but the first need a plan of their own, with its own results.
+    code = """
+        import resource
+        import numpy as np
+        import fast_konno_ohmachi as ko
+
+        freq_out = np.append(1.0, np.linspace(5, 6, 1_000_000))
+        weights = ko.PrecomputedWeights([1.0, 2.0], freq_out=freq_out, method="truncated")
+        rows = np.ones((4, 2))
+        with open("/proc/self/statm") as statm:
+            used = int(statm.read().split()[0]) * resource.getpagesize()
+        for spare, n_cores in [(10, 1), (45, 1), (45, None)]:
+            # The result takes 31 MiB.
+            limit = used + spare * 2**20
+            resource.setrlimit(resource.RLIMIT_AS, (limit, resource.RLIM_INFINITY))
+            try:
+                weights.apply_many(rows, n_cores=n_cores)
+            except MemoryError as error:
+                assert "could not allocate" in str(error)
+            else:
+                raise AssertionError(spare)
+        resource.setrlimit(resource.RLIMIT_AS, (resource.RLIM_INFINITY, resource.RLIM_INFINITY))
+        np.testing.assert_allclose(weights.apply_many(rows, n_cores=1), 1.0, rtol=1e-14)
     """
     subprocess.run([sys.executable, "-c", textwrap.dedent(code)], check=True, timeout=60)
 
@@ -887,6 +1009,14 @@ def test_bad_method_cores_and_shapes_raise():
         weights(signal)
 
 
+def _objects(*items):
+    """An array of exactly these objects, whatever NumPy could turn them into."""
+    array = np.empty(len(items), dtype=object)
+    for i, item in enumerate(items):
+        array[i] = item
+    return array
+
+
 @pytest.mark.parametrize(
     "values",
     [
@@ -897,6 +1027,13 @@ def test_bad_method_cores_and_shapes_raise():
         np.array([1.0, np.complex128(2.0 + 1.0j), 3.0], dtype=object),
         np.array([1.0, 2.0, "3"], dtype=object),
         np.array([b"1", 2.0, 3.0], dtype=object),
+        np.array([1.0, None, 3.0], dtype=object),
+        np.array([1, 2, 3], dtype="timedelta64[s]"),
+        _objects(1.0, np.array(2.0 + 1.0j), 3.0),
+        _objects(np.array(1.0), np.array("2"), np.array(3.0)),
+        _objects(1.0, np.datetime64(2, "s"), 3.0),
+        _objects(np.int64(1), np.timedelta64(2, "s"), np.int64(3)),
+        _objects(1.0, 2.0, [3.0]),
     ],
 )
 def test_other_types_than_real_numbers_raise_type_error(values):
@@ -915,8 +1052,10 @@ def test_other_types_than_real_numbers_raise_type_error(values):
 
 
 def test_objects_that_are_real_numbers_are_accepted():
-    values = np.array([1, 2.5, np.float32(3), Fraction(7, 2), Decimal("4.25")], dtype=object)
+    numbers = [2, 2.5, np.float32(3), np.uint8(4), Fraction(9, 2), Decimal("4.75"), np.array(5)]
+    values = _objects(True, *numbers)
     plain = values.astype(np.float64)
+    np.testing.assert_array_equal(ko.smooth(_objects(np.bool_(1), *numbers), plain), ko.smooth(plain, plain))
     np.testing.assert_array_equal(ko.smooth(values, values), ko.smooth(plain, plain))
     weights = ko.PrecomputedWeights(values)
     np.testing.assert_array_equal(weights.apply_many(values[None, :])[0], weights.apply(plain))

@@ -33,7 +33,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::bounds::are_moderate;
+use crate::bounds::{are_moderate, are_not_tiny, has_negative};
 use crate::cells::{Axis, Cells, Run};
 use crate::far::FarField;
 use crate::parallel::{for_each, split_lengths};
@@ -145,10 +145,17 @@ const LEAST_OF_TERMS: f64 = 2.5e-4;
 /// Outputs that a grid is not accurate enough for.
 #[derive(Default)]
 pub struct Doubtful {
-    /// Too far away for an FFT: a grid without one may do.
+    /// Too far away for an FFT: a grid without one may do. A grid without one
+    /// never leaves any here.
     pub faint: Vec<usize>,
     /// Near zeros of the window: no grid will do.
     pub canceled: Vec<usize>,
+}
+
+/// Whether [`crate::bounds::settle`] would change nothing about the smooth of
+/// `signal`, given its smallest value and the grid nodes it was read from.
+fn is_settled(least: f64, nodes: &[f64], signal: &[f64]) -> bool {
+    are_moderate(nodes) && are_not_tiny(nodes) && (least >= 0.0 || has_negative(signal))
 }
 
 /// Samples per task when scattering or gathering on several threads.
@@ -256,29 +263,28 @@ impl Grid {
             let sums = plain_polynomial(&self.stencil, axis, &run, &weight);
             self.judge(&run, &weight, floor, &sums, &mut doubtful);
         }
-        (doubtful, least >= 0.0 && are_moderate(&total))
+        (doubtful, is_settled(least, &total, signal))
     }
 
-    /// The least sum of weights that an FFT copes with.
+    /// The least sum of weights that the grid copes with, if it does not cancel.
     fn floor(&self, samples: usize) -> f64 {
         if self.uses_fft() {
             LEAST_WEIGHT * samples as f64
         } else {
-            0.0
+            f64::MIN_POSITIVE
         }
     }
 
     /// Sorts out the outputs of `run`, whose sums of weights are `sums`.
     fn judge(&self, run: &Run, nodes: &[f64], floor: f64, sums: &[f64], doubtful: &mut Doubtful) {
-        let least = LEAST_OF_TERMS * self.stencil.terms(nodes, run.cell);
-        if sums
-            .iter()
-            .fold(true, |all, &w| all & (w >= least.max(floor)))
-        {
+        let least = floor.max(LEAST_OF_TERMS * self.stencil.terms(nodes, run.cell));
+        if sums.iter().fold(true, |all, &w| all & (w >= least)) {
             return;
         }
         for (c, &weight) in (run.start..run.end).zip(sums) {
-            if weight < floor {
+            // Without an FFT, only cancellation makes a sum this small, or even
+            // negative. Another grid would do no better.
+            if weight < floor && self.uses_fft() {
                 doubtful.faint.push(c);
             } else if weight < least {
                 doubtful.canceled.push(c);
@@ -343,7 +349,8 @@ impl Grid {
             let mut found = found.lock().expect("smallest output");
             *found = found.min(least);
         });
-        found.into_inner().expect("smallest output") >= 0.0 && are_moderate(&total)
+        let least = found.into_inner().expect("smallest output");
+        is_settled(least, &total, signal)
     }
 
     /// [`Grid::apply`] on two signals at once, with the same results.
@@ -359,8 +366,8 @@ impl Grid {
         let output = self.cells.output(freq_out);
         let least = gather_scaled_2(self.isa, output, &self.stencil, [&a, &b], factor, out);
         [
-            least[0] >= 0.0 && are_moderate(&a),
-            least[1] >= 0.0 && are_moderate(&b),
+            is_settled(least[0], &a, signals[0]),
+            is_settled(least[1], &b, signals[1]),
         ]
     }
 
@@ -956,6 +963,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The weights of a narrow band vanish together at a zero of the window, and
+    /// rounding leaves a sum of either sign.
+    #[test]
+    fn a_grid_without_an_fft_finds_no_output_faint() {
+        let mut negative = 0;
+        for isa in Isa::all() {
+            for (bandwidth, width) in [(10.0, 1e-7), (40.0, 1e-8), (40.0, 1e-5), (188.5, 1e-6)] {
+                for turns in [-7, -1, 1, 2, 30] {
+                    let band: Vec<f64> = (0..2000)
+                        .map(|i| 3.0 * (1.0 + width * f64::from(i) / 2000.0))
+                        .collect();
+                    let zero = f64::from(turns) * std::f64::consts::PI / bandwidth;
+                    let freq_out: Vec<f64> = (-20..=20)
+                        .map(|i| 3.0 * 10f64.powf(zero) * (1.0 + 0.1 * width * f64::from(i)))
+                        .collect();
+                    let signal = vec![1.0; band.len()];
+                    let mut out = vec![0.0; freq_out.len()];
+                    let grid = grid(isa, &band, &freq_out, bandwidth, false);
+                    let (sums, planned) = grid.weights(&band, &freq_out);
+                    let (doubtful, _) = grid.smooth(&band, &freq_out, &signal, &mut out, 1);
+                    for doubtful in [planned, doubtful] {
+                        assert!(doubtful.faint.is_empty());
+                        for (c, &sum) in sums.iter().enumerate() {
+                            assert!(sum > 0.0 || doubtful.canceled.contains(&c), "{sum}");
+                        }
+                    }
+                    negative += sums.iter().filter(|&&sum| sum < 0.0).count();
+                }
+            }
+        }
+        assert!(negative > 0);
     }
 
     #[test]

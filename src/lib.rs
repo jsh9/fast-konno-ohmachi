@@ -3,10 +3,12 @@
 use std::sync::Arc;
 
 use numpy::ndarray::Array2;
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArrayMethods};
+use numpy::{
+    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyUntypedArray, PyUntypedArrayMethods,
+};
 use pyo3::exceptions::{PyMemoryError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyFloat, PyString, PyType};
+use pyo3::types::{PyAny, PyDict, PyType};
 
 use crate::kernel::{bad_core_count, parse_method, smooth_signal, Cores, KernelError, Plan};
 
@@ -74,22 +76,42 @@ fn complex_error() -> PyErr {
     not_real("complex ones; smooth the amplitudes of a complex spectrum, numpy.abs(spectrum)")
 }
 
-/// Raises ``TypeError`` for text and complex numbers in an array of objects.
-/// NumPy would parse the one and cut off the other.
+/// Raises ``TypeError`` for anything but real numbers in an array of objects.
+/// NumPy would parse text, cut off imaginary parts, count the days of a date,
+/// and turn ``None`` into NaN.
 fn check_objects(array: &Bound<'_, PyAny>) -> PyResult<()> {
-    let numbers = array.py().import("numbers")?;
-    let (complex, real) = (numbers.getattr("Complex")?, numbers.getattr("Real")?);
+    let py = array.py();
+    let numbers = py.import("numbers")?;
+    let decimal = py.import("decimal")?.getattr("Decimal")?;
+    let real = (numbers.getattr("Real")?, decimal).into_pyobject(py)?;
+    let mut last: Option<Bound<'_, PyType>> = None;
     for item in array.getattr("flat")?.try_iter()? {
         let item = item?;
-        if item.is_exact_instance_of::<PyFloat>() {
+        let class = item.get_type();
+        // Most arrays hold one type, and then only its first item takes time.
+        if last.as_ref().is_some_and(|last| last.is(&class)) {
             continue;
         }
-        if item.is_instance_of::<PyString>() || item.is_instance_of::<PyBytes>() {
-            return Err(not_real(format!("an array with {}", item.repr()?)));
+        // NumPy's scalars and arrays without dimensions say what they hold.
+        let kind = item
+            .getattr("dtype")
+            .and_then(|dtype| dtype.getattr("kind")?.extract::<char>());
+        let (is_real, is_complex) = match kind {
+            Ok(kind) => ("biuf".contains(kind), kind == 'c'),
+            Err(_) => (
+                item.is_instance(&real)?,
+                item.is_instance(&numbers.getattr("Complex")?)?,
+            ),
+        };
+        if !is_real {
+            return Err(if is_complex {
+                complex_error()
+            } else {
+                not_real(format!("an array with {}", item.repr()?))
+            });
         }
-        if item.is_instance(&complex)? && !item.is_instance(&real)? {
-            return Err(complex_error());
-        }
+        // The type of an array does not say what the next one holds.
+        last = (!item.is_instance_of::<PyUntypedArray>()).then_some(class);
     }
     Ok(())
 }
@@ -231,7 +253,8 @@ fn smooth<'py>(
 ///
 /// Build this once when many spectra share ``freq_in``, ``freq_out``, and
 /// ``bandwidth``. :meth:`apply` then skips that part, and :meth:`apply_many`
-/// smooths a whole batch. Results equal those of :func:`smooth` up to rounding.
+/// smooths a whole batch. Results agree with those of :func:`smooth` to about
+/// nine digits or more.
 ///
 /// Short spectra store the weight of every (input, output) pair, up to 64 MiB
 /// of them. Longer ones store a few values per frequency, so memory grows with

@@ -26,7 +26,6 @@
 
 use std::cell::Cell;
 
-use crate::bounds::are_plain;
 use crate::cells::{ends, log_ratio, Axis, Cells};
 use crate::parallel::{for_each, split_lengths};
 use crate::simd::{multiversion, Isa, Simd};
@@ -102,22 +101,23 @@ pub fn windows(freq_in: &[f64], freq_out: &[f64], reach: f64) -> (Vec<usize>, Ve
     } else {
         (1.0 - ERROR, 1.0 + ERROR)
     };
-    // The factor itself overflows before all frequencies are in reach, but its
-    // square root does not.
+    // The factor itself overflows long before all frequencies are in reach. Its
+    // square root nearly lasts until then.
     let up = (0.5 * reach).exp();
     let down = 1.0 / up;
     let mut low = Vec::with_capacity(freq_out.len());
     let mut high = Vec::with_capacity(freq_out.len());
     let (mut from, mut to) = (0, 0);
     for &fc in freq_out {
-        let start = fc * down * down;
+        // Zero and infinity would not stay what they are times `less` and `more`.
+        let start = (fc * down * down).max(f64::MIN_POSITIVE);
         while from < freq_in.len() && freq_in[from] < start * less {
             from += 1;
         }
         if from < freq_in.len() && freq_in[from] < start * more {
             from = skip(freq_in, from, start * more, |f| log_ratio(f, fc) < -reach);
         }
-        let end = fc * up * up;
+        let end = (fc * up * up).min(f64::MAX);
         to = to.max(from);
         while to < freq_in.len() && freq_in[to] < end * less {
             to += 1;
@@ -297,8 +297,7 @@ impl Sliding {
     }
 
     /// Weighted mean of `signal` at every output, into `out`. Returns the
-    /// [`Sliding::thin`] outputs, and whether [`crate::bounds::settle`] would
-    /// change nothing at the others.
+    /// [`Sliding::thin`] outputs.
     pub fn smooth(
         &self,
         freq_in: &[f64],
@@ -306,13 +305,12 @@ impl Sliding {
         signal: &[f64],
         out: &mut [f64],
         workers: usize,
-    ) -> (Vec<(usize, usize, usize)>, bool) {
+    ) -> Vec<(usize, usize, usize)> {
         let sums = self.sums::<1, 2>(sweep_weighted, freq_in, freq_out, [signal], workers);
         for (value, [total, weight]) in out.iter_mut().zip(&sums) {
             *value = total / weight;
         }
-        let thin = self.thin(sums.iter().map(|&[_, weight]| weight));
-        (thin, are_plain(self.isa, out))
+        self.thin(sums.iter().map(|&[_, weight]| weight))
     }
 
     /// Outputs `(c, low, high)` that only see a few samples near the ends of
@@ -336,8 +334,7 @@ impl Sliding {
         sums.into_iter().map(|[weight]| weight).collect()
     }
 
-    /// Window sums of one signal times `factor`, one factor per output. Returns
-    /// whether [`crate::bounds::settle`] would change nothing.
+    /// Window sums of one signal times `factor`, one factor per output.
     pub fn apply(
         &self,
         freq_in: &[f64],
@@ -346,12 +343,11 @@ impl Sliding {
         signal: &[f64],
         out: &mut [f64],
         workers: usize,
-    ) -> bool {
+    ) {
         let sums = self.sums::<1, 1>(sweep_1, freq_in, freq_out, [signal], workers);
         for ((value, [total]), factor) in out.iter_mut().zip(sums).zip(factor) {
             *value = total * factor;
         }
-        are_plain(self.isa, out)
     }
 
     /// [`Sliding::apply`] on four signals at once, with the same results. The
@@ -363,16 +359,13 @@ impl Sliding {
         factor: &[f64],
         signals: [&[f64]; 4],
         out: [&mut [f64]; 4],
-    ) -> [bool; 4] {
+    ) {
         let sums = self.sums::<4, 4>(sweep_4, freq_in, freq_out, signals, 1);
-        let mut settled = [false; 4];
         for (r, out) in out.into_iter().enumerate() {
             for ((value, totals), factor) in out.iter_mut().zip(&sums).zip(factor) {
                 *value = totals[r] * factor;
             }
-            settled[r] = are_plain(self.isa, out);
         }
-        settled
     }
 }
 
@@ -720,7 +713,7 @@ mod tests {
                 for bandwidth in [0.9, 10.0, 40.0] {
                     let plan = sliding(isa, &freq_in, freq_out, bandwidth);
                     let mut out = vec![0.0; freq_out.len()];
-                    let (thin, _) = plan.smooth(&freq_in, freq_out, &signals[0], &mut out, 1);
+                    let thin = plan.smooth(&freq_in, freq_out, &signals[0], &mut out, 1);
                     let mut threaded = vec![0.0; freq_out.len()];
                     plan.smooth(&freq_in, freq_out, &signals[0], &mut threaded, 3);
                     let positions = Positions::new(isa, &freq_in, freq_out, bandwidth, (0, n));
