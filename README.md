@@ -17,6 +17,24 @@ A Python library for the spectral smoothing of [Konno and Ohmachi (1998)](https:
 - The speedup also depends on the length of the spectrum. Over pykooh, it is less than 300 times at 500 points, and it continues to grow beyond 15,000 points. See [Benchmarks](#5-benchmarks).
 - The results are the same. pykooh, konnoohmachi, and obspy agree with this library to about 1e-14.
 
+## How to cite
+
+If you use this library in published work, please cite it, with the version that you used (`fast_konno_ohmachi.__version__`):
+
+> Shi, J. (2026). Fast Konno-Ohmachi (version 0.2.0) [Computer software]. https://github.com/jsh9/fast-konno-ohmachi
+
+```bibtex
+@software{shi_fast_konno_ohmachi,
+  author  = {Shi, Jian},
+  title   = {{Fast Konno-Ohmachi}},
+  year    = {2026},
+  version = {0.2.0},
+  url     = {https://github.com/jsh9/fast-konno-ohmachi}
+}
+```
+
+Please also cite [Konno and Ohmachi (1998)](https://doi.org/10.1785/BSSA0880010228), who developed the smoothing method.
+
 ## 1. Why it is so fast
 
 There are two independent factors that contribute to the speed: an efficient implementation (Rust, kernel optimization, and SIMD), and an efficient algorithm (band-limited gridding). Together they form _Fast_ Konno-Ohmachi. The figure below starts from the time of pykooh on the Linux computer and shows how much each part contributes. The axis is logarithmic, so the length of a bar represents a speedup factor. Each factor applies on top of the previous ones, so the total speedup is the product of all four: 1.2 × 4 × 8 × 2,100, which is 79,000 without the rounding.
@@ -229,21 +247,3 @@ The errors are larger in two situations:
 
 - They are relative to the largest amplitude in the neighborhood of an output. Next to an isolated peak that is a million times higher than its surroundings, they are about 1e-11 for the full window and 1e-8 for the truncated one.
 - With the full window, they reach about 3e-10 at outputs for which almost all samples lie near zeros of the window. This occurs between the lowest frequencies of a spectrum if the bandwidth is high. It also occurs next to a very narrow band that contains almost all samples. If such a band is also a peak, both effects multiply. If all samples lie even closer to a zero, so that `x = b log10(f / fc)` differs from it by a small fraction d of itself, the error is about 1e-15 / d, because double precision does not resolve that difference any better.
-
-## 8. How to cite
-
-If you use this library in published work, please cite it, with the version that you used (`fast_konno_ohmachi.__version__`):
-
-> Shi, J. (2026). Fast Konno-Ohmachi (version 0.2.0) [Computer software]. https://github.com/jsh9/fast-konno-ohmachi
-
-```bibtex
-@software{shi_fast_konno_ohmachi,
-  author  = {Shi, Jian},
-  title   = {{Fast Konno-Ohmachi}},
-  year    = {2026},
-  version = {0.2.0},
-  url     = {https://github.com/jsh9/fast-konno-ohmachi}
-}
-```
-
-Please also cite [Konno and Ohmachi (1998)](https://doi.org/10.1785/BSSA0880010228), who developed the smoothing method.
