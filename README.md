@@ -14,26 +14,8 @@ A Python library for the spectral smoothing of [Konno and Ohmachi (1998)](https:
 </p>
 
 - On this spectrum, the library is about 20,000 to 80,000 times faster than [pykooh](https://github.com/arkottke/pykooh), 30,000 to 50,000 times faster than [konnoohmachi](https://github.com/HerrMuellerluedenscheid/konnoohmachi), and 30,000 to 240,000 times faster than [obspy](https://github.com/obspy/obspy), depending on the computer. [hvsrpy](https://github.com/jpvantassel/hvsrpy) only offers a truncated window, for which this library is 6,700 times faster on the Linux computer.
-- The speedup also depends on the length of the spectrum. Over pykooh, it is less than 300 times at 500 points, and it continues to grow beyond 15,000 points. See [Benchmarks](#5-benchmarks).
+- The speedup also depends on the length of the spectrum. Over pykooh, it is less than 300 times at 500 points, and it continues to grow beyond 15,000 points. See [Benchmarks](#6-benchmarks).
 - The results are the same. pykooh, konnoohmachi, and obspy agree with this library to about 1e-14.
-
-## How to cite
-
-If you use this library in published work, please cite it, with the version that you used (`fast_konno_ohmachi.__version__`):
-
-> Shi, J. (2026). Fast Konno-Ohmachi (version 0.2.0) [Computer software]. https://github.com/jsh9/fast-konno-ohmachi
-
-```bibtex
-@software{shi_fast_konno_ohmachi,
-  author  = {Shi, Jian},
-  title   = {{Fast Konno-Ohmachi}},
-  year    = {2026},
-  version = {0.2.0},
-  url     = {https://github.com/jsh9/fast-konno-ohmachi}
-}
-```
-
-Please also cite [Konno and Ohmachi (1998)](https://doi.org/10.1785/BSSA0880010228), who developed the smoothing method.
 
 ## 1. Why it is so fast
 
@@ -66,9 +48,27 @@ Band-limited gridding does not compute weights for pairs. On a logarithmic frequ
 2. smooths the values on that grid, and
 3. reads the result from the grid at each output frequency.
 
-Every point is processed once on the way to the grid and once on the way back, so doubling the number of points at most doubles the work. The error of the gridding is smaller than the rounding error of double-precision arithmetic. [Section 6](#6-details-of-band-limited-gridding) gives the details.
+Every point is processed once on the way to the grid and once on the way back, so doubling the number of points at most doubles the work. The error of the gridding is smaller than the rounding error of double-precision arithmetic. [Section 7](#7-details-of-band-limited-gridding) gives the details.
 
-## 2. Installation
+## 2. How to cite
+
+If you use this library in published work, please cite it, with the version that you used (`fast_konno_ohmachi.__version__`):
+
+> Shi, J. (2026). Fast Konno-Ohmachi (version 0.2.0) [Computer software]. https://github.com/jsh9/fast-konno-ohmachi
+
+```bibtex
+@software{shi_fast_konno_ohmachi,
+  author  = {Shi, Jian},
+  title   = {{Fast Konno-Ohmachi}},
+  year    = {2026},
+  version = {0.2.0},
+  url     = {https://github.com/jsh9/fast-konno-ohmachi}
+}
+```
+
+Please also cite [Konno and Ohmachi (1998)](https://doi.org/10.1785/BSSA0880010228), who developed the smoothing method.
+
+## 3. Installation
 
 ```bash
 pip install fast-konno-ohmachi
@@ -76,9 +76,9 @@ pip install fast-konno-ohmachi
 
 Pre-built packages are available for Python 3.10 and newer on Linux, macOS, and Windows, for x86-64 and arm64 processors. NumPy is the only dependency. Rust is not needed, except to build the library from source.
 
-## 3. Usage
+## 4. Usage
 
-### 3.1. Smooth a spectrum
+### 4.1. Smooth a spectrum
 
 ```python
 import numpy as np
@@ -96,7 +96,7 @@ smoothed = ko.smooth(spectrum, freq, bandwidth=40)
 - `freq` has to be positive and strictly increasing, so the value at 0 Hz has to be removed. The spacing can be linear, logarithmic, or irregular.
 - `bandwidth` is the coefficient `b` in Konno and Ohmachi (1998). A lower value smooths more. The default is 40.
 
-### 3.2. Choose the output frequencies
+### 4.2. Choose the output frequencies
 
 By default, the result has the same frequencies as the input. `freq_out` selects others, which also have to be positive and strictly increasing:
 
@@ -105,7 +105,7 @@ freq_out = np.geomspace(0.1, 25, 100)  # 100 values with logarithmic spacing
 smoothed = ko.smooth(spectrum, freq, bandwidth=40, freq_out=freq_out)
 ```
 
-### 3.3. Smooth many spectra
+### 4.3. Smooth many spectra
 
 If many spectra share the same frequencies, `PrecomputedWeights` does the common part of the work only once:
 
@@ -117,7 +117,7 @@ smoothed = weights.apply_many(spectra)  # all of them
 smoothed_first = weights.apply(spectra[0])  # only one
 ```
 
-### 3.4. Truncate the window
+### 4.4. Truncate the window
 
 The window of Konno and Ohmachi (1998) extends over all frequencies. Some programs truncate it to its central peak, where `|b log10(f / fc)| <= 3`. To reproduce their results:
 
@@ -127,7 +127,7 @@ smoothed = ko.smooth(spectrum, freq, bandwidth=40, method="truncated")
 
 hvsrpy, and pykooh with `simplified=True`, use this window as well. They differ where it contains few or no points of the spectrum, for example at low frequencies: pykooh returns NaN if the weights add up to 0.3 or less, and hvsrpy returns 0 if the window is empty. This library uses the full window if the truncated one is empty, so every output has a value. If a frequency lies on the edge of the window to within a relative difference of 1e-14, which can happen with logarithmic spacing, this library includes it. In the others, rounding decides, and the results can differ by about 1e-6. It is slower than the default, `method="exact"`, on all but short spectra.
 
-### 3.5. Use several CPU cores
+### 4.5. Use several CPU cores
 
 `apply_many` uses all available cores. `smooth` and `apply` use one, unless told otherwise:
 
@@ -137,36 +137,36 @@ smoothed = ko.smooth(spectrum, freq, bandwidth=40, n_cores=None)  # None: all co
 
 A second core is only used where it saves time, which is above about 700,000 points, or 80,000 points with `method="truncated"`. The result does not depend on the number of cores. A value above the number of cores that are available raises a `ValueError`.
 
-## 4. Examples
+## 5. Examples
 
 The figures show the raw Fourier amplitude spectrum in gray, and the smoothed spectrum, with a bandwidth of 40, in blue. `demo/Demo_konno_ohmachi_smooth.py` reproduces them.
 
-### 4.1. Imperial Valley, 1940
+### 5.1. Imperial Valley, 1940
 
 The El Centro record.
 
 ![Acceleration at El Centro in 1940, and its spectrum before and after smoothing](https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/example-el-centro-1940.png)
 
-### 4.2. Michoacan, 1985
+### 5.2. Michoacan, 1985
 
 Recorded in Mexico City.
 
 ![Acceleration in Mexico City in 1985, and its spectrum before and after smoothing](https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/example-mexico-city-1985.png)
 
-### 4.3. Tohoku-Oki, 2011
+### 5.3. Tohoku-Oki, 2011
 
 Recorded at one of the KiK-net stations.
 
 ![Spectrum of the 2011 Tohoku-Oki earthquake before and after smoothing](https://raw.githubusercontent.com/jsh9/fast-konno-ohmachi/main/demo/example-tohoku-2011.png)
 
-### 4.4. Data sources
+### 5.4. Data sources
 
 - The first two records are in the public domain. They are from NOAA's [Strong Motion Earthquake Data Values of Digitized Strong-Motion Accelerograms, 1933-1994](https://doi.org/10.25921/4ac6-8z18).
 - The third record is from the [KiK-net](https://www.kyoshin.bosai.go.jp/) database in Japan: National Research Institute for Earth Science and Disaster Resilience (2019), NIED K-NET, KiK-net, [doi:10.17598/NIED.0004](https://doi.org/10.17598/NIED.0004).
 
-## 5. Benchmarks
+## 6. Benchmarks
 
-The benchmarks use the spectrum of [Section 4.3](#43-tohoku-oki-2011), which has 15,000 linearly spaced frequencies from 0.0033 to 50 Hz, and a bandwidth of 40. All times in this section are in milliseconds.
+The benchmarks use the spectrum of [Section 5.3](#53-tohoku-oki-2011), which has 15,000 linearly spaced frequencies from 0.0033 to 50 Hz, and a bandwidth of 40. All times in this section are in milliseconds.
 
 | Computer | Processor | Python |
 |---|---|---|
@@ -176,7 +176,7 @@ The benchmarks use the spectrum of [Section 4.3](#43-tohoku-oki-2011), which has
 
 All libraries run on one core. Their versions are pykooh 0.5.1, konnoohmachi 1.0.0, obspy 1.5.2, and hvsrpy 2.1.0. Each time is the best of at least three runs, or a single run if it takes more than ten seconds. The time that Numba takes to compile pykooh and hvsrpy is excluded. `demo/benchmark.py` reproduces the tables.
 
-### 5.1. One spectrum, full window
+### 6.1. One spectrum, full window
 
 The shorter spectra consist of every 30th, 10th, and 3rd point of the record.
 
@@ -201,9 +201,9 @@ The shorter spectra consist of every 30th, 10th, and 3rd point of the record.
 - With AVX2 instead of AVX-512, fast-konno-ohmachi takes 0.106 ms for 15,000 points on the Linux computer, and with neither it takes 0.233 ms.
 - The first call in a process takes about 0.5 ms more, mostly to plan a Fourier transform that later calls reuse. With the truncated window it takes one to three milliseconds more, mostly to obtain memory that later calls reuse.
 
-### 5.2. One spectrum, truncated window
+### 6.2. One spectrum, truncated window
 
-This is the window of [Section 3.4](#34-truncate-the-window). "15,000 outputs" is one per input frequency, and "419 outputs" is 100 per decade. The times are from the Linux computer.
+This is the window of [Section 4.4](#44-truncate-the-window). "15,000 outputs" is one per input frequency, and "419 outputs" is 100 per decade. The times are from the Linux computer.
 
 | Outputs | fast-konno-ohmachi (ms) | pykooh (ms) | hvsrpy (ms) | vs pykooh | vs hvsrpy |
 |---|---|---|---|---|---|
@@ -212,7 +212,7 @@ This is the window of [Section 3.4](#34-truncate-the-window). "15,000 outputs" i
 
 Below 0.01 Hz, 18 of the 419 outputs have no point of the spectrum inside the truncated window. There hvsrpy returns 0 and pykooh returns NaN, while fast-konno-ohmachi uses the full window. At all other outputs, the results of hvsrpy agree to 1e-13 of the peak.
 
-### 5.3. Many spectra, full window
+### 6.3. Many spectra, full window
 
 This compares `PrecomputedWeights` with `CachedSmoother` of pykooh, which stores a matrix with one weight for every pair of frequencies (1.8 GB for 15,000 outputs). `CachedSmoother` has no batch method, so the table lists 64 times its time for one spectrum. A loop over 64 spectra takes slightly longer than that. The times are from the Linux computer.
 
@@ -225,7 +225,7 @@ This compares `PrecomputedWeights` with `CachedSmoother` of pykooh, which stores
 | 1 spectrum | 419 | 0.0307 | 3.27 | 110x |
 | 64 spectra | 419 | 1.69 | 210 | 120x |
 
-## 6. Details of band-limited gridding
+## 7. Details of band-limited gridding
 
 With `x = b log10(f)`, every output is a sum of `w(x - y)` times the signal over all samples, where `w(x) = (sin(x) / x)^4`. The Fourier transform of `w` is a cubic B-spline, which is exactly zero beyond wavenumber 4. The sum can therefore be evaluated on a uniform grid in `x`, as in a [nonuniform fast Fourier transform](https://doi.org/10.1137/18M120885X):
 
@@ -239,9 +239,9 @@ Samples in the same grid cell share their work: each cell is reduced to twelve s
 
 The truncated window is not band-limited. `src/sliding.rs` represents it as a sum of eight cosines instead, and evaluates them with running sums along the spectrum.
 
-## 7. Tests
+## 8. Tests
 
-The tests smooth the spectra of the three earthquakes in [Section 4](#4-examples), starting from the accelerogram for the first two. The results are compared with the formula of Konno and Ohmachi (1998), summed with 30 significant digits, and with the output of obspy, pykooh, konnoohmachi, and hvsrpy. The tolerance is 1e-11 for the full window and 1e-9 for the truncated one, and the measured errors are below 3e-14 and 4e-12. `tools/generate_references.py` computes the reference values without using this library.
+The tests smooth the spectra of the three earthquakes in [Section 5](#5-examples), starting from the accelerogram for the first two. The results are compared with the formula of Konno and Ohmachi (1998), summed with 30 significant digits, and with the output of obspy, pykooh, konnoohmachi, and hvsrpy. The tolerance is 1e-11 for the full window and 1e-9 for the truncated one, and the measured errors are below 3e-14 and 4e-12. `tools/generate_references.py` computes the reference values without using this library.
 
 The errors are larger in two situations:
 
