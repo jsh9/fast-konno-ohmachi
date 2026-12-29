@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "If you use this library in published work, please cite it as below."
+type: software
+title: "Fast Konno-Ohmachi"
+abstract: "A Python library, written in Rust, for the spectral smoothing of Konno and Ohmachi (1998), with an O(N) algorithm based on band-limited gridding."
+authors:
+  - family-names: Shi
+    given-names: Jian
+# Update these two fields with every release.
+version: 0.2.0
+date-released: 2026-12-28
+license: MIT
+repository-code: "https://github.com/jsh9/fast-konno-ohmachi"
+repository-artifact: "https://pypi.org/project/fast-konno-ohmachi/"
+keywords:
+  - konno-ohmachi
+  - smoothing
+  - seismology
+  - spectrum
